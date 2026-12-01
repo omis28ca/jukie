@@ -44,6 +44,7 @@ storage/imports/*
 !storage/imports/.gitkeep
 storage/player-state.json
 storage/player-state.json.*.tmp
+storage/player-state.json.transition/
 
 # IDE / editor
 .idea/

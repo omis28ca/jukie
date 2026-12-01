@@ -37,7 +37,7 @@ library, and a basic four-digit PIN for admin actions.
 - Add a track to the queue, or promote/demote it in the "play next" slot.
 - Upvote a track: plays it next and saves it to the active mood if it is not already there.
 - Downvote a track: removes it from the queue/playlist.
-- Select a mood playlist to play.
+- Browse mood playlists and their songs.
 - Upload audio or video (`.mp3`, `.mp4`, `.wav`, `.m4a`, `.flac`) via drag/drop, with a metadata
   preview after upload.
 - Search YouTube from the homepage search bar and add a result straight to the library and the queue,
@@ -80,6 +80,38 @@ library, and a basic four-digit PIN for admin actions.
 | Media tooling | `ffprobe` and `ffmpeg` for metadata and artwork, `yt-dlp` for YouTube downloads |
 
 MQTT is used for home-automation remote control and audio-output control.
+
+### Experimental Party DJ
+
+The Admin drawer has an opt-in experimental Party DJ. While enabled it scans existing and newly
+added library tracks in the background, and chooses an analyzed song when no guest requests remain.
+It favors similar tempos, keys and Essentia's estimated danceability, avoids recently played songs
+and penalizes consecutive artists.
+The analysis is stored in the database; failed tracks can be retried from the Admin drawer.
+Admins can also review and correct individual tempo, danceability and key estimates there. A
+manually corrected BPM disables beat matching for that track because its detected beat grid may
+no longer match; ordinary crossfading still works.
+
+Install Python packages from `apps/server/src/dj/requirements.txt` in a virtual environment and set
+`PARTY_DJ_PYTHON` to that environment's Python executable before starting IrDJ. For example, on
+Ubuntu run `python3 -m venv /opt/irdj-dj-venv`, then
+`/opt/irdj-dj-venv/bin/pip install -r apps/server/src/dj/requirements.txt`, and set
+`PARTY_DJ_PYTHON=/opt/irdj-dj-venv/bin/python` in the server environment. Tracks must be 10 seconds
+to 20 minutes long; decoding or analysis failures are reported in the Admin drawer. The standalone
+analyzer can also be run with `python apps/server/src/dj/analyze.py <audio-file>`.
+
+When Party DJ is enabled, IrDJ prepares a six-second overlap near the end of a track. It aligns
+estimated beats with at most a 6% temporary tempo adjustment, then returns the incoming song to
+normal speed over four seconds; if beat confidence is low or tempos
+are incompatible, it uses an ordinary crossfade. The overlap is rendered ahead of time and played
+through the same mpv output, so a second audio device is not required. Once the overlap starts, the
+incoming track becomes now playing; skip and seek apply to it. Pause and volume also work during
+the overlap. If the overlap cannot be prepared in time, normal sequential playback continues.
+
+**Limitations:** danceability is an algorithmic estimate, not a trained mood model, and BPM is not a
+reliable measure of energy. Beat, key and danceability estimates can be incorrect. Essentia has separate
+[licensing requirements](https://essentia.upf.edu/licensing_information.html); its optional
+pretrained models are not included or used here.
 
 ---
 
@@ -129,7 +161,7 @@ unreferenced upload and artwork files.
 | Main content | Now playing, queue, and search across Queue, Library, and YouTube |
 | Library drawer | Browse, filter, enqueue, preview, YouTube download, delete (admin) |
 | Upload drawer | Drag/drop uploader |
-| Moods drawer | Browse moods and their songs, select a mood to play |
+| Moods drawer | Browse moods and their songs; admins can select a mood to play |
 | Chat overlay and drawer | Recent messages, live conversation, online guests, and admin chat clearing |
 | Admin drawer | PIN entry, volume, moods, mood-from-history, audio output, storage management |
 
@@ -522,7 +554,7 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | `GET` | `/api/queue/history?limit=` | Recently played or skipped tracks, newest first (`limit` 1-200, default 50) |
 | `POST` | `/api/queue` | Enqueue `{ songId, playNext? }` |
 | `DELETE` | `/api/queue/:id` | Remove one upcoming item (requester or admin) |
-| `DELETE` | `/api/queue` | Admin clears everything; a guest clears only their own entries |
+| `DELETE` | `/api/queue` | Admin clears the upcoming queue |
 | `POST` | `/api/queue/shuffle` | Admin — reshuffles upcoming tracks (keeps `playNext` pins first) |
 | `POST` | `/api/queue/:id/vote` | Downvote (removes the track) |
 | `POST` | `/api/queue/:id/upvote` | Upvote (play next + save to the active mood) |
@@ -536,7 +568,7 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | `POST` | `/api/queue/:id/resume` | Anyone |
 | `POST` | `/api/queue/:id/start` | Anyone |
 | `POST` | `/api/queue/:id/stop` | Anyone |
-| `POST` | `/api/queue/:id/clear` | Admin or requester |
+| `POST` | `/api/queue/:id/clear` | Admin clears the upcoming queue |
 | `POST` | `/api/queue/:id/now-playing` | Play this track immediately |
 
 ### Player
@@ -563,7 +595,7 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | `POST` | `/api/moods/from-history` | Admin — build a mood from the playback history: `{ name, limit? }` or `{ name, songIds }` |
 | `PUT` | `/api/moods/:id` | Admin |
 | `DELETE` | `/api/moods/:id` | Admin |
-| `POST` | `/api/moods/:id/select` | Replace the queue with this mood and make it active |
+| `POST` | `/api/moods/:id/select` | Admin replaces the queue with this mood and makes it active |
 
 ### Admin
 
@@ -634,6 +666,10 @@ Socket.IO is used for live updates. Clients pass their name (and PIN, when known
 
 ## Deploying on Ubuntu
 
+For the existing `music.local` server, use the [production deployment runbook](deploy/DEPLOYMENT.md)
+instead of assuming the server checkout is clean. It covers backups, updates, verification and
+rollback, including the Party DJ Python environment.
+
 Single process: the server serves the built web app, so only `apps/server` needs to run.
 
 ```bash
@@ -670,8 +706,8 @@ Notes for a headless box:
   at the LAN address rather than `localhost`, and set `TRUST_PROXY` when nginx sits in front.
 - `ecosystem.config.cjs` is ready for pm2 (`pm2 start ecosystem.config.cjs && pm2 save && pm2 startup`);
   a plain systemd unit running `node src/index.js` from `apps/server` works just as well.
-- Pull updates with `git pull`, then re-run `npm install`, `npm run prisma:push` (server) and
-  `npm run build` (web) before restarting.
+- Before updating, inspect the worktree and back up the application and database. Do not pull over
+  uncommitted deployment changes; see the [production runbook](deploy/DEPLOYMENT.md).
 
 ### Moving to a new location (Wi-Fi setup)
 

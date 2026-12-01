@@ -21,8 +21,7 @@ function artistAwareOrder(items, previousArtist = "") {
 /**
  * Queue policy:
  * 1) `playNext` tracks still win and keep their FIFO order.
- * 2) Remaining tracks keep their queued order (or a manual shuffle order), then are reordered to
- *    avoid consecutive artists when an alternative exists.
+ * 2) Guest requests precede automatic DJ picks. Within each group, avoid consecutive artists.
  */
 export function orderQueuedItems(items, { previousArtist = "" } = {}) {
   const queue = Array.isArray(items) ? items : [];
@@ -39,5 +38,9 @@ export function orderQueuedItems(items, { previousArtist = "" } = {}) {
     ? normalizeArtist(playNext[playNext.length - 1].song?.artist)
     : normalizeArtist(previousArtist);
 
-  return [...playNext, ...artistAwareOrder(orderedRegular, initialArtist)];
+  const guests = artistAwareOrder(orderedRegular.filter((item) => item.requesterKey !== "party-dj"), initialArtist);
+  const lastGuestArtist = guests.length ? guests[guests.length - 1].song?.artist : initialArtist;
+  return [...playNext, ...guests, ...artistAwareOrder(
+    orderedRegular.filter((item) => item.requesterKey === "party-dj"), lastGuestArtist
+  )];
 }

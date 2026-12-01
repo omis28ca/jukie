@@ -1,5 +1,5 @@
 import { httpError, requireObjectBody } from "../lib/http.js";
-import { getRequester } from "../lib/identity.js";
+import { getRequester, requireAdmin } from "../lib/identity.js";
 import { runtime } from "../runtime.js";
 import {
   authorizeTransport,
@@ -45,7 +45,7 @@ export async function queueRoutes(fastify) {
     return removeQueueItem(request.params?.id, getRequester(request));
   });
 
-  fastify.delete("/api/queue", async (request) => {
+  fastify.delete("/api/queue", { preHandler: requireAdmin }, async (request) => {
     return clearQueue(getRequester(request));
   });
 
@@ -73,7 +73,7 @@ export async function queueRoutes(fastify) {
     return playNow(request.params?.id, getRequester(request));
   });
 
-  fastify.post("/api/queue/:id/clear", async (request) => {
+  fastify.post("/api/queue/:id/clear", { preHandler: requireAdmin }, async (request) => {
     await authorizeTransport(request.params?.id, getRequester(request));
     return clearQueue(getRequester(request));
   });

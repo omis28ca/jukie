@@ -166,6 +166,7 @@ export async function deleteMood(moodId) {
  * upvotes save into.
  */
 export async function selectMood(moodId, viewer) {
+  if (!viewer?.isAdmin) throw httpError(403, "Only an admin can load a mood");
   const id = typeof moodId === "string" ? moodId.trim() : "";
   if (!id) throw httpError(400, "mood id is required");
 

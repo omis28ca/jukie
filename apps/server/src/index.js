@@ -10,6 +10,7 @@ import { prisma } from "./db.js";
 import { setRuntime } from "./runtime.js";
 import { createRealtime } from "./realtime.js";
 import { createPlayerService } from "./services/player.js";
+import { createPartyDj } from "./services/party-dj.js";
 import { createImportWatcher, recoverFolderImports } from "./services/imports.js";
 import { createMqttBridge } from "./services/mqtt.js";
 import { getAudioOutputSetting, getVolumeSetting, setVolumeSetting } from "./services/settings.js";
@@ -47,8 +48,9 @@ const player = createPlayerService({
   persistVolume: setVolumeSetting
 });
 const mqttBridge = createMqttBridge(fastify.log);
+const partyDj = createPartyDj({ prisma, player, logger: fastify.log, onQueueUpdated: realtime.broadcastQueue });
 
-setRuntime({ player, realtime, logger: fastify.log });
+setRuntime({ player, partyDj, realtime, logger: fastify.log });
 realtime.onBroadcast((event, payload) => {
   if (event === "player:state") mqttBridge.publishState(payload);
 });
@@ -99,6 +101,7 @@ function shutdown(signal) {
   shutdownPromise = (async () => {
     fastify.log.info(`Received ${signal}, shutting down`);
     const playerShutdownPromise = player.shutdown();
+    await partyDj.shutdown();
     await folderImporter.stop();
     await playerShutdownPromise;
     await mqttBridge.stop();
@@ -128,6 +131,7 @@ try {
     await prisma.queueItem.updateMany({ where: { status: "playing" }, data: { status: "queued" } });
   }
   if (!isShuttingDown) await recoverFolderImports();
+  if (!isShuttingDown) await partyDj.start();
   if (!isShuttingDown) await player.activate();
   if (!isShuttingDown) {
     await folderImporter.start();
@@ -141,6 +145,7 @@ try {
   if (!isShuttingDown) {
     isShuttingDown = true;
     await folderImporter.stop();
+    await partyDj.shutdown();
     await player.shutdown();
     await mqttBridge.stop();
     await fastify.close();

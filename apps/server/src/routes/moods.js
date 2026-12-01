@@ -38,7 +38,7 @@ export async function moodRoutes(fastify) {
     return deleteMood(request.params?.id);
   });
 
-  fastify.post("/api/moods/:id/select", async (request) => {
+  fastify.post("/api/moods/:id/select", { preHandler: requireAdmin }, async (request) => {
     return selectMood(request.params?.id, getRequester(request));
   });
 }

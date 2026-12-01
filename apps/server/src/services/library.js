@@ -165,6 +165,8 @@ export async function deleteSong(songId, logger = runtime.logger) {
 
   await prisma.$transaction([
     prisma.queueItem.deleteMany({ where: { songId: song.id } }),
+    prisma.appSetting.deleteMany({ where: { key: `partyDj.analysis.${song.id}` } }),
+    prisma.appSetting.deleteMany({ where: { key: `partyDj.override.${song.id}` } }),
     prisma.song.delete({ where: { id: song.id } })
   ]);
   await runtime.realtime.broadcastQueue();

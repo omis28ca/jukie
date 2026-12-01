@@ -6,6 +6,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { config } from "../config.js";
 import { mapSong } from "../lib/serializers.js";
 import { orderQueuedItems } from "./queue-order.js";
+import { runtime } from "../runtime.js";
+import { planTransition } from "../dj/transition-plan.js";
+import { renderTransition } from "../dj/render-transition.js";
 
 const IS_WIN = process.platform === "win32";
 const DEFAULT_AUDIO_OUTPUT_DEVICE_ID = "auto";
@@ -36,6 +39,7 @@ const playerStateSetting = process.env.PLAYER_STATE_FILE || "../../storage/playe
 const PLAYER_STATE_PATH = isAbsolute(playerStateSetting)
   ? playerStateSetting
   : join(process.cwd(), playerStateSetting);
+const TRANSITION_DIRECTORY = `${PLAYER_STATE_PATH}.transition`;
 
 async function readPersistedPlayerState() {
   try {
@@ -119,7 +123,8 @@ export function createPlayerService({
   emitQueueUpdated = async () => {},
   deferStartup = false,
   initialVolume = 80,
-  persistVolume = async () => {}
+  persistVolume = async () => {},
+  extraPlayerArgs = []
 }) {
   console.info(`[jukebox-player] mpv executable: ${MPV_EXEC}`);
 
@@ -132,6 +137,7 @@ export function createPlayerService({
   let persistVolumeTimer = null;
   let isStopping = false;
   let isAdvancing = false;
+  let advancementRequested = false;
   let advancementPromise = Promise.resolve();
   let isStartupReady = !deferStartup;
   let isQueueStopped = false;
@@ -146,6 +152,17 @@ export function createPlayerService({
   const pendingRequests = new Map();
   let preferredAudioOutputDeviceId = DEFAULT_AUDIO_OUTPUT_DEVICE_ID;
   let lastPlayedArtist = "";
+  let lastPlayedSong = null;
+  let activeItemId = null;
+  let transitionTimer = null;
+  let transitionPreparation = null;
+  let preparedTransition = null;
+  let activeTransition = null;
+  let transitionGeneration = 0;
+  let transitionCommitPromise = Promise.resolve();
+  let positionRate = 1;
+  let speedRampTimer = null;
+  let speedRampPromise = Promise.resolve();
   let audioOutputApplyStatus = {
     applied: null,
     message: "Using system default output device.",
@@ -160,7 +177,7 @@ export function createPlayerService({
     io.emit("player:state", getState());
   }
 
-  function getPositionSeconds() {
+  function getUnroundedPositionSeconds() {
     if (!currentQueueItem) {
       return 0;
     }
@@ -170,7 +187,7 @@ export function createPlayerService({
     let position = elapsedBeforePauseSec;
 
     if (state === "playing" && Number.isFinite(playbackStartedAtMs)) {
-      position += (Date.now() - playbackStartedAtMs) / 1000;
+      position += ((Date.now() - playbackStartedAtMs) / 1000) * positionRate;
     }
 
     if (!Number.isFinite(position) || position < 0) {
@@ -181,7 +198,11 @@ export function createPlayerService({
       position = Math.min(position, duration);
     }
 
-    return Math.round(position * 10) / 10;
+    return position;
+  }
+
+  function getPositionSeconds() {
+    return Math.round(getUnroundedPositionSeconds() * 10) / 10;
   }
 
   function getState() {
@@ -190,8 +211,10 @@ export function createPlayerService({
       volume,
       nowPlaying: mapSong(currentQueueItem?.song ?? null),
       positionSeconds: getPositionSeconds(),
+      playbackSpeed: positionRate,
       loopQueue: isLoopQueueEnabled,
       queueStopped: isQueueStopped,
+      transition: activeTransition ? { mode: activeTransition.plan.mode } : null,
       audioOutput: {
         deviceId: preferredAudioOutputDeviceId,
         applied: audioOutputApplyStatus.applied,
@@ -226,10 +249,16 @@ export function createPlayerService({
     let msg;
     try { msg = JSON.parse(line); } catch { return; }
     if (msg.request_id !== undefined && pendingRequests.has(msg.request_id)) {
-      const { resolve, timeout } = pendingRequests.get(msg.request_id);
+      const { resolve, reject, timeout } = pendingRequests.get(msg.request_id);
       clearTimeout(timeout);
       pendingRequests.delete(msg.request_id);
-      resolve(msg.data ?? null);
+      if (msg.error && msg.error !== "success") reject(new Error(`mpv command failed: ${msg.error}`));
+      else resolve(msg.data ?? null);
+    }
+    if (msg.event === "file-loaded" && activeTransition) {
+      handleTransitionFileLoaded().catch((error) => {
+        io.emit("player:error", { message: `Party DJ transition failed: ${error.message}` });
+      });
     }
   }
 
@@ -329,15 +358,271 @@ export function createPlayerService({
     };
   }
 
+  async function removeTransitionFiles(transition) {
+    if (!transition?.directory) return;
+    await rm(transition.directory, { recursive: true, force: true });
+  }
+
+  function startSpeedRamp(initialSpeed) {
+    clearInterval(speedRampTimer);
+    if (Math.abs(initialSpeed - 1) < 0.001) {
+      positionRate = 1;
+      return;
+    }
+    let step = 0;
+    let busy = false;
+    const itemId = currentQueueItem?.id;
+    speedRampTimer = setInterval(() => {
+      if (busy || state !== "playing" || !mpvSocket || currentQueueItem?.id !== itemId) return;
+      busy = true;
+      step += 1;
+      const speed = 1 + (initialSpeed - 1) * Math.max(0, 1 - step / 8);
+      speedRampPromise = (async () => {
+        await sendCommand(["set_property", "speed", speed]);
+        elapsedBeforePauseSec = getUnroundedPositionSeconds();
+        playbackStartedAtMs = Date.now();
+        positionRate = speed;
+        if (step === 8) clearInterval(speedRampTimer);
+      })().catch((error) => {
+        clearInterval(speedRampTimer);
+        io.emit("player:error", { message: `Party DJ could not restore playback speed: ${error.message}` });
+      }).finally(() => { busy = false; });
+    }, 500);
+    speedRampTimer.unref?.();
+  }
+
+  function invalidateTransitionPreparation() {
+    transitionGeneration += 1;
+    transitionPreparation?.abort.abort();
+    const prepared = preparedTransition;
+    preparedTransition = null;
+    if (prepared) {
+      removeTransitionFiles(prepared).catch((error) => {
+        console.warn(`[jukebox-player] failed to remove transition files: ${error.message}`);
+      });
+    }
+  }
+
+  async function handleTransitionFileLoaded() {
+    const transition = activeTransition;
+    if (!transition || !mpvSocket) return;
+    const path = await sendCommand(["get_property", "path"]);
+    if (activeTransition !== transition || path !== transition.next.song.path) return;
+    activeTransition = null;
+    elapsedBeforePauseSec = transition.incomingOffset;
+    playbackStartedAtMs = state === "playing" ? Date.now() : null;
+    positionRate = transition.plan.speed;
+    startSpeedRamp(transition.plan.speed);
+    await removeTransitionFiles(transition);
+    emitState();
+  }
+
+  async function prepareTransition(outgoing, generation, abort) {
+    let directory = null;
+    try {
+      const queued = await prisma.queueItem.findMany({
+        where: { status: "queued" },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        include: { song: true }
+      });
+      const next = orderQueuedItems(queued, { previousArtist: outgoing.song?.artist })[0]
+        ?? await runtime.partyDj.chooseNext(outgoing.song);
+      if (!next || generation !== transitionGeneration || abort.signal.aborted) return;
+      const [outgoingAnalysis, incomingAnalysis] = await Promise.all([
+        runtime.partyDj.getAnalysis(outgoing.song.id),
+        runtime.partyDj.getAnalysis(next.song.id)
+      ]);
+      const outgoingFeatures = {
+        ...outgoingAnalysis,
+        durationSeconds: outgoingAnalysis?.durationSeconds || Number(outgoing.song.duration)
+      };
+      const plan = planTransition(outgoingFeatures, incomingAnalysis);
+      const incomingDuration = incomingAnalysis?.durationSeconds || Number(next.song.duration);
+      if (!plan || !Number.isFinite(incomingDuration) || incomingDuration <= plan.duration * plan.speed + 3) return;
+      await mkdir(TRANSITION_DIRECTORY);
+      directory = TRANSITION_DIRECTORY;
+      const outputPath = join(directory, "mix.wav");
+      await renderTransition({
+        outgoingPath: outgoing.song.path,
+        incomingPath: next.song.path,
+        outputPath,
+        plan,
+        signal: abort.signal
+      });
+      if (generation !== transitionGeneration || abort.signal.aborted) return;
+      preparedTransition = { outgoing, next, plan, outputPath, directory };
+      directory = null;
+      await emitQueueUpdated();
+    } catch (error) {
+      if (!abort.signal.aborted) {
+        console.warn(`[jukebox-player] could not prepare Party DJ transition: ${error.message}`);
+        io.emit("player:error", { message: `Party DJ transition unavailable: ${error.message}` });
+      }
+    } finally {
+      if (directory) await removeTransitionFiles({ directory });
+    }
+  }
+
+  async function commitTransition(transition, position) {
+    const { outgoing, next, plan, outputPath } = transition;
+    if (currentQueueItem?.id !== outgoing.id || state !== "playing" || !mpvSocket ||
+        !runtime.partyDj?.isEnabled() || position > plan.outgoingStart + 0.1) return false;
+
+    await sendCommand(["loadfile", outputPath, "append"]);
+    try {
+      await sendCommand(["loadfile", next.song.path, "append", {
+        start: String(plan.incomingStart + plan.duration * plan.speed),
+        speed: String(plan.speed)
+      }]);
+      const committed = await prisma.$transaction(async (tx) => {
+        if (isStopping || isQueueStopped || !runtime.partyDj?.isEnabled()) return false;
+        const queued = await tx.queueItem.findMany({
+          where: { status: "queued" },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          include: { song: true }
+        });
+        if (orderQueuedItems(queued, { previousArtist: outgoing.song?.artist })[0]?.id !== next.id) return false;
+        const claimed = await tx.queueItem.updateMany({
+          where: { id: next.id, status: "queued" },
+          data: { status: "playing", playNext: false }
+        });
+        if (!claimed.count) return false;
+        const completed = await tx.queueItem.updateMany({
+          where: { id: outgoing.id, status: "playing" },
+          data: isLoopQueueEnabled
+            ? { status: "queued", playNext: false, createdAt: new Date() }
+            : { status: "played" }
+        });
+        if (!completed.count) throw new Error("Outgoing queue item is no longer playing");
+        return true;
+      });
+      if (!committed) {
+        await sendCommand(["playlist-clear"]);
+        return false;
+      }
+
+      async function rollbackQueue() {
+        await prisma.$transaction([
+          prisma.queueItem.updateMany({
+            where: { id: next.id, status: "playing" },
+            data: { status: "queued", playNext: next.playNext }
+          }),
+          prisma.queueItem.updateMany({
+            where: { id: outgoing.id, status: { in: ["played", "queued"] } },
+            data: { status: "playing", createdAt: outgoing.createdAt }
+          })
+        ]);
+      }
+      let currentPosition;
+      try {
+        currentPosition = await sendCommand(["get_property", "time-pos"]);
+      } catch (error) {
+        await rollbackQueue();
+        throw error;
+      }
+      if (isStopping || isQueueStopped || !runtime.partyDj?.isEnabled() ||
+          !Number.isFinite(currentPosition) || currentPosition > plan.outgoingStart + 0.15) {
+        await rollbackQueue();
+        await sendCommand(["playlist-clear"]);
+        return false;
+      }
+      activeTransition = { ...transition, incomingOffset: plan.incomingStart + plan.duration * plan.speed };
+      currentQueueItem = next;
+      activeItemId = next.id;
+      lastPlayedArtist = outgoing.song?.artist || "";
+      lastPlayedSong = outgoing.song;
+      elapsedBeforePauseSec = 0;
+      playbackStartedAtMs = Date.now();
+      positionRate = plan.speed;
+      try {
+        await sendCommand(["playlist-next", "force"]);
+      } catch (error) {
+        await rollbackQueue();
+        currentQueueItem = outgoing;
+        activeItemId = outgoing.id;
+        elapsedBeforePauseSec = currentPosition;
+        playbackStartedAtMs = Date.now();
+        positionRate = 1;
+        activeTransition = null;
+        throw error;
+      }
+      io.emit("player:now-playing", mapSong(next.song));
+      emitState();
+      try { await emitQueueUpdated(); }
+      catch (error) {
+        io.emit("player:error", { message: `Failed to broadcast transition queue: ${error.message}` });
+      }
+      return true;
+    } catch (error) {
+      try { await sendCommand(["playlist-clear"]); }
+      catch (cleanupError) {
+        console.warn(`[jukebox-player] failed to clear transition playlist: ${cleanupError.message}`);
+      }
+      throw error;
+    }
+  }
+
+  function startTransitionMonitor() {
+    clearInterval(transitionTimer);
+    let ticking = false;
+    let lastAttempt = 0;
+    transitionTimer = setInterval(async () => {
+      if (ticking || !runtime.partyDj?.isEnabled() || !currentQueueItem || !mpvSocket ||
+          state !== "playing" || activeTransition || exitStatusOverride || isStopping || isQueueStopped) return;
+      const duration = Number(currentQueueItem.song?.duration);
+      if (!Number.isFinite(duration) || duration <= 15 || getPositionSeconds() < duration - 25) return;
+      ticking = true;
+      try {
+        if (!preparedTransition && !transitionPreparation && Date.now() - lastAttempt >= 5000) {
+          lastAttempt = Date.now();
+          const abort = new AbortController();
+          const preparation = { abort };
+          transitionPreparation = preparation;
+          preparation.promise = prepareTransition(currentQueueItem, transitionGeneration, abort).catch((error) => {
+            console.warn(`[jukebox-player] transition preparation failed: ${error.message}`);
+          }).finally(() => {
+            if (transitionPreparation === preparation) transitionPreparation = null;
+          });
+        }
+        const transition = preparedTransition;
+        if (!transition) return;
+        const position = await sendCommand(["get_property", "time-pos"]);
+        if (!Number.isFinite(position) || position < transition.plan.outgoingStart - 0.02) return;
+        preparedTransition = null;
+        try {
+          transitionCommitPromise = commitTransition(transition, position);
+          const committed = await transitionCommitPromise;
+          if (!committed) await removeTransitionFiles(transition);
+        } catch (error) {
+          await removeTransitionFiles(transition);
+          throw error;
+        } finally {
+          transitionCommitPromise = Promise.resolve();
+        }
+      } catch (error) {
+        io.emit("player:error", { message: `Party DJ transition failed: ${error.message}` });
+      } finally {
+        ticking = false;
+      }
+    }, 50);
+    transitionTimer.unref?.();
+  }
+
   // ─── Playback control ────────────────────────────────────────────
 
   async function ensurePlaying() {
-    if (isAdvancing) return advancementPromise;
+    if (isAdvancing) {
+      advancementRequested = true;
+      return advancementPromise;
+    }
     if (!isStartupReady || isStopping || isQueueStopped || mpvProcess) return;
     isAdvancing = true;
     advancementPromise = (async () => {
       try {
-        await playNext();
+        do {
+          advancementRequested = false;
+          await playNext();
+        } while (advancementRequested && isStartupReady && !isStopping && !isQueueStopped && !mpvProcess);
       } finally {
         isAdvancing = false;
       }
@@ -366,7 +651,9 @@ export function createPlayerService({
       include: { song: true }
     });
     const nextItem =
-      orderQueuedItems(queuedItems, { previousArtist: currentQueueItem?.song?.artist || lastPlayedArtist })[0] ?? null;
+      orderQueuedItems(queuedItems, { previousArtist: currentQueueItem?.song?.artist || lastPlayedArtist })[0]
+      ?? await runtime.partyDj?.chooseNext(lastPlayedSong)
+      ?? null;
 
     if (!nextItem) {
       currentQueueItem = null;
@@ -382,15 +669,21 @@ export function createPlayerService({
     }
     if (isStopping || isQueueStopped) return;
 
-    currentQueueItem = nextItem;
-    exitStatusOverride = null;
-    elapsedBeforePauseSec = 0;
-    playbackStartedAtMs = Date.now();
-
-    await prisma.queueItem.update({
-      where: { id: nextItem.id },
+    const claimed = await prisma.queueItem.updateMany({
+      where: { id: nextItem.id, status: "queued" },
       data: { status: "playing", playNext: false }
     });
+    if (!claimed.count) {
+      advancementRequested = true;
+      return;
+    }
+
+    currentQueueItem = nextItem;
+    activeItemId = nextItem.id;
+    exitStatusOverride = null;
+    positionRate = 1;
+    elapsedBeforePauseSec = 0;
+    playbackStartedAtMs = Date.now();
 
     await emitQueueUpdated();
     if (isStopping || isQueueStopped) {
@@ -434,6 +727,7 @@ export function createPlayerService({
         `--volume=${volume}`,
         `--audio-device=${preferredAudioOutputDeviceId}`,
         `--input-ipc-server=${socketSpec.ipcArg}`,
+        ...extraPlayerArgs,
         nextItem.song.path
       ],
       { env: playerEnv() }
@@ -467,12 +761,19 @@ export function createPlayerService({
       sendCommand(["set_property", "volume", volume]).catch(() => {});
       // Best effort re-assertion in case runtime audio-device switching is supported.
       sendCommand(["set_property", "audio-device", preferredAudioOutputDeviceId]).catch(() => {});
+      startTransitionMonitor();
     });
-
-    const capturedItemId = nextItem.id;
 
     mpvProcess.once("close", (code) => {
       closeHandlingPromise = (async () => {
+        await transitionCommitPromise.catch(() => {});
+        clearInterval(transitionTimer);
+        clearInterval(speedRampTimer);
+        await speedRampPromise;
+        invalidateTransitionPreparation();
+        const transition = activeTransition;
+        activeTransition = null;
+        if (transition) await removeTransitionFiles(transition);
         if (mpvSocket) { mpvSocket.destroy(); mpvSocket = null; }
         if (!capturedSocketSpec.isNamedPipe) {
           try { await rm(capturedSocketSpec.connectPath, { force: true }); } catch {}
@@ -482,7 +783,7 @@ export function createPlayerService({
           console.warn(`[jukebox-player] failed to clear player state: ${error.message}`);
         });
 
-        if (currentQueueItem?.id === capturedItemId) {
+        if (currentQueueItem?.id === activeItemId) {
           if (!exitStatusOverride && code !== 0) {
             exitStatusOverride = "error";
             io.emit("player:error", { message: `mpv exited with code ${code ?? "unknown"}` });
@@ -491,7 +792,7 @@ export function createPlayerService({
           const shouldLoopCurrentItem = finalStatus === "played" && isLoopQueueEnabled;
           try {
             await prisma.queueItem.update({
-              where: { id: capturedItemId },
+              where: { id: activeItemId },
               data: shouldLoopCurrentItem
                 ? {
                     status: "queued",
@@ -506,7 +807,9 @@ export function createPlayerService({
             }
           }
           lastPlayedArtist = currentQueueItem.song?.artist || "";
+          lastPlayedSong = currentQueueItem.song;
           currentQueueItem = null;
+          activeItemId = null;
         }
 
         if (mpvProcess === launchedProcess) mpvProcess = null;
@@ -530,6 +833,8 @@ export function createPlayerService({
   // ─── Admin controls ──────────────────────────────────────────────
 
   async function skip() {
+    await transitionCommitPromise.catch(() => {});
+    invalidateTransitionPreparation();
     if (!mpvProcess) return;
     exitStatusOverride = "skipped";
     if (mpvSocket) {
@@ -539,6 +844,7 @@ export function createPlayerService({
   }
 
   async function pause() {
+    await transitionCommitPromise.catch(() => {});
     if (!mpvProcess) return;
     if (!mpvSocket) {
       await waitForIpcReady(1200);
@@ -567,6 +873,7 @@ export function createPlayerService({
   }
 
   async function resume() {
+    await transitionCommitPromise.catch(() => {});
     if (!mpvProcess) return;
     if (!mpvSocket) {
       await waitForIpcReady(1200);
@@ -594,6 +901,7 @@ export function createPlayerService({
   }
 
   async function setVolume(nextVolume) {
+    await transitionCommitPromise.catch(() => {});
     if (!Number.isFinite(nextVolume)) return;
     volume = Math.max(0, Math.min(100, Math.round(nextVolume)));
     if (mpvSocket) {
@@ -611,6 +919,10 @@ export function createPlayerService({
   }
 
   async function seek(positionSeconds) {
+    await transitionCommitPromise.catch(() => {});
+    invalidateTransitionPreparation();
+    clearInterval(speedRampTimer);
+    await speedRampPromise;
     if (!mpvProcess || !currentQueueItem) return;
 
     const normalizedPosition = Number(positionSeconds);
@@ -629,7 +941,18 @@ export function createPlayerService({
     if (!mpvSocket) return;
 
     try {
-      await sendCommand(["set_property", "time-pos", targetPosition]);
+      if (activeTransition) {
+        activeTransition.incomingOffset = targetPosition;
+        activeTransition.plan = { ...activeTransition.plan, speed: 1 };
+        await sendCommand(["loadfile", currentQueueItem.song.path, "replace", { start: String(targetPosition) }]);
+        positionRate = 1;
+      } else {
+        if (positionRate !== 1) {
+          await sendCommand(["set_property", "speed", 1]);
+          positionRate = 1;
+        }
+        await sendCommand(["set_property", "time-pos", targetPosition]);
+      }
     } catch {
       return;
     }
@@ -686,6 +1009,8 @@ export function createPlayerService({
   async function stop() {
     if (isStopping) return;
     isQueueStopped = true;
+    await transitionCommitPromise.catch(() => {});
+    invalidateTransitionPreparation();
     await advancementPromise;
 
     if (!mpvProcess) {
@@ -720,6 +1045,10 @@ export function createPlayerService({
   async function shutdown() {
     isStopping = true;
     isQueueStopped = true;
+    await transitionCommitPromise.catch(() => {});
+    clearInterval(transitionTimer);
+    invalidateTransitionPreparation();
+    await transitionPreparation?.promise;
     await orphanCleanupPromise.catch(() => {});
     await advancementPromise;
     if (!mpvProcess) {
@@ -797,7 +1126,11 @@ export function createPlayerService({
   }
 
   function cleanupOrphanedPlayback() {
-    orphanCleanupPromise = performOrphanedPlaybackCleanup();
+    orphanCleanupPromise = (async () => {
+      const result = await performOrphanedPlaybackCleanup();
+      await rm(TRANSITION_DIRECTORY, { recursive: true, force: true });
+      return result;
+    })();
     return orphanCleanupPromise;
   }
 
@@ -816,6 +1149,7 @@ export function createPlayerService({
     cleanupOrphanedPlayback,
     shutdown,
     getState,
-    getAudioOutputPreference
+    getAudioOutputPreference,
+    cancelPartyDjPreparation: invalidateTransitionPreparation
   };
 }

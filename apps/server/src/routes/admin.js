@@ -30,6 +30,25 @@ async function directoryReport(directory) {
 }
 
 export async function adminRoutes(fastify) {
+  fastify.get("/api/admin/party-dj", { preHandler: requireAdmin }, async () => runtime.partyDj.status());
+
+  fastify.post("/api/admin/party-dj", { preHandler: requireAdmin }, async (request) => {
+    requireObjectBody(request.body);
+    if (typeof request.body.enabled !== "boolean") throw httpError(400, "enabled must be a boolean");
+    return runtime.partyDj.setEnabled(request.body.enabled);
+  });
+
+  fastify.post("/api/admin/party-dj/retry", { preHandler: requireAdmin }, async () => runtime.partyDj.retryFailed());
+
+  fastify.get("/api/admin/party-dj/analysis/:id", { preHandler: requireAdmin }, async (request) =>
+    runtime.partyDj.getCorrection(request.params.id)
+  );
+
+  fastify.post("/api/admin/party-dj/analysis/:id", { preHandler: requireAdmin }, async (request) => {
+    requireObjectBody(request.body);
+    return runtime.partyDj.setCorrection(request.params.id, request.body);
+  });
+
   fastify.post("/api/admin/auth", async (request) => {
     requireObjectBody(request.body);
 

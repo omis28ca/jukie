@@ -118,8 +118,8 @@ export async function removeQueueItem(queueItemId, viewer) {
 }
 
 export async function clearQueue(viewer) {
-  const where = viewer.isAdmin ? { status: "queued" } : { status: "queued", requesterKey: viewer.key };
-  const result = await prisma.queueItem.updateMany({ where, data: { status: "cleared" } });
+  if (!viewer?.isAdmin) throw httpError(403, "Only an admin can clear the queue");
+  const result = await prisma.queueItem.updateMany({ where: { status: "queued" }, data: { status: "cleared" } });
 
   await runtime.realtime.broadcastQueue();
   return { ok: true, clearedCount: result.count };

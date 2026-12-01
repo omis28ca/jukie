@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import ArtThumb from '../ArtThumb.vue';
 import { api } from '../../lib/api';
 import { useSessionStore } from '../../stores/session';
@@ -20,6 +20,13 @@ const ui = useUiStore();
 
 const pin = ref('');
 const pinError = ref('');
+const partyDj = ref(null);
+const partyDjBusy = ref(false);
+const partyDjSongId = ref('');
+const partyDjAnalysis = ref(null);
+const partyDjCorrection = ref({ bpm: '', danceability: '', key: '', scale: '' });
+const partyDjCorrectionBusy = ref(false);
+let partyDjTimer = null;
 
 const newMoodName = ref('');
 const renamingId = ref('');
@@ -88,8 +95,90 @@ onMounted(async () => {
     await loadOutputs();
     await loadHistory();
     await loadStorage();
+    await loadPartyDj();
   }
+  partyDjTimer = setInterval(() => {
+    if (session.isAdmin) loadPartyDj();
+  }, 5000);
 });
+
+onUnmounted(() => clearInterval(partyDjTimer));
+
+async function loadPartyDj() {
+  try {
+    partyDj.value = await api.get('/api/admin/party-dj');
+  } catch (error) {
+    ui.error(error);
+  }
+}
+
+async function togglePartyDj() {
+  partyDjBusy.value = true;
+  try {
+    partyDj.value = await api.post('/api/admin/party-dj', { enabled: !partyDj.value?.enabled });
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    partyDjBusy.value = false;
+  }
+}
+
+async function retryPartyDj() {
+  partyDjBusy.value = true;
+  try {
+    partyDj.value = await api.post('/api/admin/party-dj/retry');
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    partyDjBusy.value = false;
+  }
+}
+
+async function loadPartyDjAnalysis() {
+  const songId = partyDjSongId.value;
+  partyDjAnalysis.value = null;
+  partyDjCorrection.value = { bpm: '', danceability: '', key: '', scale: '' };
+  if (!songId) return;
+  partyDjCorrectionBusy.value = true;
+  try {
+    const result = await api.get(`/api/admin/party-dj/analysis/${encodeURIComponent(songId)}`);
+    if (partyDjSongId.value !== songId) return;
+    partyDjAnalysis.value = result;
+    partyDjCorrection.value = {
+      bpm: result.override?.bpm ?? '',
+      danceability: result.override?.danceability ?? '',
+      key: result.override?.key ?? '',
+      scale: result.override?.scale ?? ''
+    };
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    partyDjCorrectionBusy.value = false;
+  }
+}
+
+async function savePartyDjCorrection(reset = false) {
+  if (!partyDjSongId.value) return;
+  const correction = partyDjCorrection.value;
+  const payload = reset ? {} : {
+    bpm: correction.bpm === '' ? null : Number(correction.bpm),
+    danceability: correction.danceability === '' ? null : Number(correction.danceability),
+    key: correction.key || null,
+    scale: correction.scale || null
+  };
+  partyDjCorrectionBusy.value = true;
+  try {
+    partyDjAnalysis.value = await api.post(
+      `/api/admin/party-dj/analysis/${encodeURIComponent(partyDjSongId.value)}`, payload
+    );
+    if (reset) partyDjCorrection.value = { bpm: '', danceability: '', key: '', scale: '' };
+    ui.success(reset ? 'Analysis corrections cleared' : 'Analysis corrections saved');
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    partyDjCorrectionBusy.value = false;
+  }
+}
 
 async function loadStorage() {
   storageLoading.value = true;
@@ -234,6 +323,7 @@ async function submitPin() {
     await loadOutputs();
     await loadHistory();
     await loadStorage();
+    await loadPartyDj();
   } catch (error) {
     pinError.value = error?.message || 'That PIN was rejected.';
   }
@@ -400,6 +490,79 @@ async function deleteSong(song) {
     </section>
 
     <fieldset class="admin-body" :disabled="!isAdmin">
+      <section class="section">
+        <div class="section-head"><h2>Party DJ</h2></div>
+        <div class="panel stack">
+          <p>Automatically pick analyzed library songs when guest requests run out.</p>
+          <p v-if="partyDj" class="muted small">
+            {{ partyDj.analyzed }} of {{ partyDj.total }} analyzed · {{ partyDj.failed }} failed
+            <template v-if="partyDj.scanning"> · scanning</template>
+          </p>
+          <p v-if="partyDj?.lastError" class="pin-error">{{ partyDj.lastError }}</p>
+          <p class="muted small">
+            When possible, Party DJ overlaps songs and aligns their beats with a small tempo adjustment.
+            Uncertain or incompatible beats use a regular crossfade.
+          </p>
+          <div class="row">
+            <button class="btn btn-primary" type="button" :disabled="partyDjBusy || !partyDj" @click="togglePartyDj">
+              {{ partyDj?.enabled ? 'Turn Party DJ off' : 'Turn Party DJ on' }}
+            </button>
+            <button class="btn" type="button" @click="loadPartyDj">Refresh</button>
+            <button v-if="partyDj?.failed" class="btn" type="button" :disabled="partyDjBusy" @click="retryPartyDj">
+              Retry failed tracks
+            </button>
+          </div>
+          <div>
+            <label for="party-dj-song">Review or correct a track</label>
+            <select id="party-dj-song" v-model="partyDjSongId" :disabled="partyDjCorrectionBusy" @change="loadPartyDjAnalysis">
+              <option value="">Choose a track…</option>
+              <option v-for="song in library.songs" :key="song.id" :value="song.id">
+                {{ song.title }} — {{ song.artist || 'Unknown artist' }}
+              </option>
+            </select>
+          </div>
+          <template v-if="partyDjAnalysis?.analysis">
+            <p class="muted small">
+              Detected: {{ partyDjAnalysis.analysis.bpm?.toFixed(1) }} BPM ·
+              danceability {{ partyDjAnalysis.analysis.danceability?.toFixed(2) }} ·
+              {{ partyDjAnalysis.analysis.key }} {{ partyDjAnalysis.analysis.scale }}
+            </p>
+            <div class="row">
+              <div class="min grow">
+                <label for="party-dj-bpm">BPM override</label>
+                <input id="party-dj-bpm" v-model="partyDjCorrection.bpm" type="number" min="40" max="250" step="0.1" placeholder="Detected BPM" />
+              </div>
+              <div class="min grow">
+                <label for="party-dj-danceability">Danceability override</label>
+                <input id="party-dj-danceability" v-model="partyDjCorrection.danceability" type="number" min="0" max="3" step="0.1" placeholder="Detected value" />
+              </div>
+            </div>
+            <div class="row">
+              <div class="min grow">
+                <label for="party-dj-key">Key override</label>
+                <select id="party-dj-key" v-model="partyDjCorrection.key">
+                  <option value="">Detected key</option>
+                  <option v-for="key in ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']" :key="key" :value="key">{{ key }}</option>
+                </select>
+              </div>
+              <div class="min grow">
+                <label for="party-dj-scale">Scale override</label>
+                <select id="party-dj-scale" v-model="partyDjCorrection.scale">
+                  <option value="">Detected scale</option>
+                  <option value="major">Major</option>
+                  <option value="minor">Minor</option>
+                </select>
+              </div>
+            </div>
+            <p class="muted small">Leave fields blank to use detected values. A manual BPM uses a regular crossfade because the detected beat grid may not match it.</p>
+            <div class="row">
+              <button class="btn" type="button" :disabled="partyDjCorrectionBusy" @click="savePartyDjCorrection()">Save corrections</button>
+              <button class="btn" type="button" :disabled="partyDjCorrectionBusy" @click="savePartyDjCorrection(true)">Reset corrections</button>
+            </div>
+          </template>
+          <p v-else-if="partyDjSongId && !partyDjCorrectionBusy" class="muted small">This track has not been analyzed successfully yet.</p>
+        </div>
+      </section>
       <!-- Playback -->
       <section class="section">
         <div class="section-head"><h2>Playback</h2></div>

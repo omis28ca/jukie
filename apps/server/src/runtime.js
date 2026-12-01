@@ -5,6 +5,7 @@
  */
 export const runtime = {
   player: null,
+  partyDj: null,
   realtime: null,
   folderImporter: null,
   logger: console
