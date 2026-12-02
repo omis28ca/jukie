@@ -46,6 +46,22 @@ export const ANNOUNCEMENT_DIRECTORY = `${PLAYER_STATE_PATH}.announcement`;
 export const VOICE_CLIPS_DIRECTORY = `${PLAYER_STATE_PATH}.voice-clips`;
 export const SCHEDULED_VOICE_DIRECTORY = `${PLAYER_STATE_PATH}.scheduled-voices`;
 
+export const SCHEDULED_ANNOUNCEMENT_FILTER_LABEL = "irdj-announcement";
+// Music level under a scheduled announcement (-16.5 dB).
+const SCHEDULED_ANNOUNCEMENT_MUSIC_GAIN = 0.15;
+
+/**
+ * mpv `af` entry that ducks the music and mixes the announcement over it. Synthesized voices are often
+ * much quieter than the music (about -26 dB mean), so speechnorm lifts each clip to a consistent speech
+ * level and alimiter keeps the summed signal from clipping.
+ */
+export function buildScheduledAnnouncementFilter(path) {
+  requireSupportedAnnouncementPath(path);
+  return `@${SCHEDULED_ANNOUNCEMENT_FILTER_LABEL}:lavfi=[volume=${SCHEDULED_ANNOUNCEMENT_MUSIC_GAIN}[music];` +
+    `amovie='${path}',asetpts=PTS-STARTPTS,speechnorm=e=12.5:r=0.0001:l=1[voice];` +
+    "[music][voice]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=0]";
+}
+
 async function readPersistedPlayerState() {
   try {
     return JSON.parse(await readFile(PLAYER_STATE_PATH, "utf8"));
@@ -671,8 +687,9 @@ export function createPlayerService({
     const targetProcess = mpvProcess;
     overlay = current;
     try {
-      await sendCommand(["set_property", "lavfi-complex",
-        `[aid1]volume=0.25[m];amovie='${path}',asetpts=PTS-STARTPTS[v];[m][v]amix=inputs=2:duration=first:normalize=0[ao]`]);
+      // Insert the mixer as a labelled audio filter rather than via lavfi-complex: clearing lavfi-complex
+      // deselects the song's audio track (mpv then sits at audio EOF in silence), and setting it seeks.
+      await sendCommand(["af", "pre", buildScheduledAnnouncementFilter(path)]);
       emitState();
       while (overlay === current && !current.cancelled && mpvProcess === targetProcess && mpvSocket &&
              currentQueueItem === targetItem && state !== "idle" && !isStopping) {
@@ -682,13 +699,13 @@ export function createPlayerService({
       if (overlay !== current || current.cancelled || mpvProcess !== targetProcess || !mpvSocket ||
           currentQueueItem !== targetItem || state === "idle" || isStopping)
         throw new Error("Announcement was interrupted before completion");
-      await sendCommand(["set_property", "lavfi-complex", ""]);
+      await sendCommand(["af", "remove", `@${SCHEDULED_ANNOUNCEMENT_FILTER_LABEL}`]);
       overlay = null;
       emitState();
     } catch (error) {
       if (overlay === current) {
         if (mpvSocket && mpvProcess === targetProcess) {
-          try { await sendCommand(["set_property", "lavfi-complex", ""]); }
+          try { await removeScheduledAnnouncementFilter(); }
           catch (restoreError) {
             io.emit("player:error", { message: `Could not restore music volume: ${restoreError.message}` });
             targetProcess.kill("SIGTERM");
@@ -699,6 +716,12 @@ export function createPlayerService({
       }
       throw error;
     }
+  }
+
+  async function removeScheduledAnnouncementFilter() {
+    const filters = await sendCommand(["get_property", "af"]);
+    if (Array.isArray(filters) && filters.some((filter) => filter?.label === SCHEDULED_ANNOUNCEMENT_FILTER_LABEL))
+      await sendCommand(["af", "remove", `@${SCHEDULED_ANNOUNCEMENT_FILTER_LABEL}`]);
   }
 
   function cancelScheduledAnnouncement() {
