@@ -33,6 +33,10 @@ const savedShoutouts = ref([]);
 const stationSchedule = ref({ enabled: false, intervalMinutes: 15 });
 const shoutout = ref('');
 const shoutoutBusy = ref(false);
+const requesterQueueLimit = ref(5);
+const queueLimitLoading = ref(false);
+const songRepeatMinutes = ref(60);
+const songRepeatLoading = ref(false);
 
 const newMoodName = ref('');
 const renamingId = ref('');
@@ -103,6 +107,8 @@ onMounted(async () => {
     await loadStorage();
     await loadPartyDj();
     await loadDjVoice();
+    await loadQueueLimit();
+    await loadSongRepeat();
   }
   partyDjTimer = setInterval(() => {
     if (session.isAdmin) loadPartyDj();
@@ -409,6 +415,8 @@ async function submitPin() {
     await loadStorage();
     await loadPartyDj();
     await loadDjVoice();
+    await loadQueueLimit();
+    await loadSongRepeat();
   } catch (error) {
     pinError.value = error?.message || 'That PIN was rejected.';
   }
@@ -435,6 +443,42 @@ async function loadOutputs() {
   } finally {
     outputLoading.value = false;
   }
+}
+
+async function loadQueueLimit() {
+  queueLimitLoading.value = true;
+  try {
+    const result = await api.get('/api/admin/settings/queue-limit');
+    requesterQueueLimit.value = result.limit;
+  } catch (error) { ui.error(error); }
+  finally { queueLimitLoading.value = false; }
+}
+
+async function saveQueueLimit() {
+  queueLimitLoading.value = true;
+  try {
+    const result = await api.post('/api/admin/settings/queue-limit', { limit: Number(requesterQueueLimit.value) });
+    requesterQueueLimit.value = result.limit;
+    ui.success('Requester queue limit updated');
+  } catch (error) { ui.error(error); await loadQueueLimit(); }
+  finally { queueLimitLoading.value = false; }
+}
+
+async function loadSongRepeat() {
+  songRepeatLoading.value = true;
+  try {
+    songRepeatMinutes.value = (await api.get('/api/admin/settings/song-repeat')).minutes;
+  } catch (error) { ui.error(error); }
+  finally { songRepeatLoading.value = false; }
+}
+
+async function saveSongRepeat() {
+  songRepeatLoading.value = true;
+  try {
+    songRepeatMinutes.value = (await api.post('/api/admin/settings/song-repeat', { minutes: Number(songRepeatMinutes.value) })).minutes;
+    ui.success('Song repeat interval updated');
+  } catch (error) { ui.error(error); await loadSongRepeat(); }
+  finally { songRepeatLoading.value = false; }
 }
 
 async function saveOutput() {
@@ -694,6 +738,18 @@ async function deleteSong(song) {
       <section class="section">
         <div class="section-head"><h2>Playback</h2></div>
         <div class="panel stack">
+          <form class="stack" @submit.prevent="saveQueueLimit">
+            <label for="requester-queue-limit">Waiting songs per requester</label>
+            <input id="requester-queue-limit" v-model.number="requesterQueueLimit" type="number" min="1" max="1000" required :disabled="queueLimitLoading" />
+            <span class="muted small">Applies to guests' waiting songs. The current song is not counted; admins are unlimited.</span>
+            <button class="btn" type="submit" :disabled="queueLimitLoading">Save queue limit</button>
+          </form>
+          <form class="stack" @submit.prevent="saveSongRepeat">
+            <label for="song-repeat-minutes">Minimum time before a song repeats (minutes)</label>
+            <input id="song-repeat-minutes" v-model.number="songRepeatMinutes" type="number" min="0" max="10080" required :disabled="songRepeatLoading" />
+            <span class="muted small">Applies to all playback, including admins and Party DJ. Use 0 to disable; blocked songs remain queued.</span>
+            <button class="btn" type="submit" :disabled="songRepeatLoading">Save repeat interval</button>
+          </form>
           <div class="vol-row">
             <label for="admin-volume">Room volume — {{ player.volume }}%</label>
             <input
@@ -719,6 +775,7 @@ async function deleteSong(song) {
               Clear queue ({{ queue.count }})
             </button>
           </div>
+          <p class="muted small">Loop repeats mood and Party DJ tracks; individual requests play once.</p>
 
           <p class="muted small">
             Player state: <strong>{{ player.state }}</strong> ·

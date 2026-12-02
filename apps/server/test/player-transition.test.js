@@ -71,6 +71,7 @@ after(async () => {
 
 async function startMix() {
   await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
   const first = await prisma.queueItem.create({ data: { songId: songs[0].id } });
   const second = await prisma.queueItem.create({ data: { songId: songs[1].id, createdAt: new Date(Date.now() + 100) } });
   events = [];
@@ -103,7 +104,7 @@ test("live overlap hands off queue state and honors pause, volume and seek", { t
   assert.ok(player.getState().positionSeconds >= 10);
   await player.stop();
   assert.equal((await prisma.queueItem.findUnique({ where: { id: second.id } })).status, "stopped");
-  assert.equal(events.filter((event) => event.name === "player:error").length, 0);
+  assert.deepEqual(events.filter((event) => event.name === "player:error"), []);
   await player.shutdown();
   player = null;
 });
@@ -156,6 +157,7 @@ test("uncertain beat estimates fall back to a normal crossfade", { timeout: 3000
 
 test("a guest request arriving during preparation takes precedence over the DJ pick", { timeout: 30000 }, async () => {
   await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
   await prisma.queueItem.create({ data: { songId: songs[0].id } });
   const automatic = await prisma.queueItem.create({ data: {
     songId: songs[1].id, requesterKey: "party-dj", requestedBy: "Party DJ",
@@ -188,4 +190,210 @@ test("a guest request arriving during preparation takes precedence over the DJ p
   await player.stop();
   await player.shutdown();
   player = null;
+});
+
+test("crossfades skip a repeated song and preserve the repeat interval for looping", { timeout: 30000 }, async () => {
+  const { getRepeatBlockedSongIds } = await import("../src/services/song-repeat.js");
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+  const first = await prisma.queueItem.create({ data: { songId: songs[0].id, createdAt: new Date(1), loopEligible: true } });
+  const repeat = await prisma.queueItem.create({ data: { songId: songs[0].id, createdAt: new Date(2) } });
+  await prisma.queueItem.create({ data: { songId: songs[1].id, createdAt: new Date(3) } });
+  const errors = [];
+  player = createPlayerService({
+    prisma, io: { emit: (name, payload) => { if (name === "player:error") errors.push(payload); } },
+    extraPlayerArgs: ["--ao=null"]
+  });
+  try {
+    await player.setLoopQueue(true);
+    await player.ensurePlaying();
+    await sleep(500);
+    await player.seek(21.5);
+    await waitUntil(() => player.getState().nowPlaying?.id === songs[1].id, "eligible crossfade did not begin");
+    assert.equal(player.getState().transition?.mode, "beatmatched");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: first.id } })).status, "queued");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: repeat.id } })).status, "queued");
+    assert.ok((await getRepeatBlockedSongIds(prisma, [songs[0].id])).has(songs[0].id));
+    assert.deepEqual(errors, []);
+  } finally {
+    await player.shutdown();
+    player = null;
+  }
+});
+
+test("play-next requesters alternate during normal playback and queue snapshots", { timeout: 30000 }, async () => {
+  const { snapshotQueue } = await import("../src/services/queue.js");
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+  await prisma.appSetting.upsert({
+    where: { key: "queue.songRepeatMinutes" },
+    create: { key: "queue.songRepeatMinutes", value: "0" },
+    update: { value: "0" }
+  });
+  setRuntime({ partyDj: null });
+  const queued = [];
+  for (const [index, key] of ["u1", "u1", "u1", "u2", "u2", "u2", "u2"].entries()) {
+    const song = await prisma.song.create({ data: {
+      title: `request ${index}`, artist: "artist", filename: songs[0].filename, path: songs[0].path, duration: 30
+    } });
+    queued.push(await prisma.queueItem.create({ data: {
+      songId: song.id, requesterKey: key, playNext: true, createdAt: new Date(index + 1)
+    } }));
+  }
+  const expected = [queued[0], queued[3], queued[1], queued[4], queued[2], queued[5], queued[6]];
+  const errors = [];
+  player = createPlayerService({
+    prisma, io: { emit: (name, payload) => { if (name === "player:error") errors.push(payload); } },
+    extraPlayerArgs: ["--ao=null"]
+  });
+  setRuntime({ player });
+  try {
+    await player.ensurePlaying();
+    for (let index = 0; index < expected.length; index += 1) {
+      assert.equal(player.getState().nowPlaying.id, expected[index].songId);
+      const active = await prisma.queueItem.findMany({
+        where: { status: { in: ["playing", "queued"] } }, include: { song: true, votes: true }
+      });
+      assert.deepEqual(snapshotQueue(active).queue.map((item) => item.id), expected.slice(index + 1).map((item) => item.id));
+      if (index < expected.length - 1) {
+        await sleep(350);
+        await player.seek(29);
+        await waitUntil(() => player.getState().nowPlaying?.id === expected[index + 1].songId, "next requester did not play");
+      }
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await player.shutdown();
+    player = null;
+    await prisma.appSetting.deleteMany({ where: { key: "queue.songRepeatMinutes" } });
+    setRuntime({ partyDj: {
+      isEnabled: () => true,
+      getAnalysis: async (id) => analysis(id === songs[0].id ? 128 : 125),
+      chooseNext: async () => null
+    } });
+  }
+});
+
+test("Party DJ crossfade selects the next requester's pinned song", { timeout: 30000 }, async () => {
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+  const anotherSong = await prisma.song.create({ data: {
+    title: "Another request", artist: "A", filename: songs[0].filename, path: songs[0].path, duration: 30
+  } });
+  await prisma.queueItem.create({ data: { songId: songs[0].id, requesterKey: "u1", playNext: true, createdAt: new Date(1) } });
+  const later = await prisma.queueItem.create({ data: { songId: anotherSong.id, requesterKey: "u1", playNext: true, createdAt: new Date(2) } });
+  const next = await prisma.queueItem.create({ data: { songId: songs[1].id, requesterKey: "u2", playNext: true, createdAt: new Date(3) } });
+  const errors = [];
+  player = createPlayerService({
+    prisma, io: { emit: (name, payload) => { if (name === "player:error") errors.push(payload); } },
+    extraPlayerArgs: ["--ao=null"]
+  });
+  try {
+    await player.ensurePlaying();
+    await sleep(500);
+    await player.seek(21.5);
+    await waitUntil(() => player.getState().nowPlaying?.id === songs[1].id, "other requester's crossfade did not start");
+    assert.equal(player.getState().transition?.mode, "beatmatched");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: next.id } })).status, "playing");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: later.id } })).status, "queued");
+    assert.deepEqual(errors, []);
+  } finally {
+    await player.shutdown();
+    player = null;
+  }
+});
+
+for (const requesterKey of ["Guest", "Admin"]) {
+  test(`crossfade does not requeue an individual ${requesterKey} request when loop is on`, { timeout: 30000 }, async () => {
+    await prisma.queueItem.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+    const request = await prisma.queueItem.create({ data: {
+      songId: songs[0].id, requesterKey, createdAt: new Date(1)
+    } });
+    await prisma.queueItem.create({ data: { songId: songs[1].id, loopEligible: true, createdAt: new Date(2) } });
+    const errors = [];
+    player = createPlayerService({
+      prisma, io: { emit: (name, payload) => { if (name === "player:error") errors.push(payload); } },
+      extraPlayerArgs: ["--ao=null"]
+    });
+    try {
+      await player.setLoopQueue(true);
+      await player.ensurePlaying();
+      await sleep(500);
+      await player.seek(21.5);
+      await waitUntil(() => player.getState().nowPlaying?.id === songs[1].id, "crossfade did not begin");
+      assert.equal(player.getState().transition?.mode, "beatmatched");
+      assert.equal((await prisma.queueItem.findUnique({ where: { id: request.id } })).status, "played");
+      assert.deepEqual(errors, []);
+    } finally {
+      await player.shutdown();
+      player = null;
+    }
+  });
+}
+
+test("normal playback loops mood entries but finishes individual requests", { timeout: 30000 }, async () => {
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+  await prisma.appSetting.upsert({
+    where: { key: "queue.songRepeatMinutes" },
+    create: { key: "queue.songRepeatMinutes", value: "0" },
+    update: { value: "0" }
+  });
+  setRuntime({ partyDj: null });
+  const request = await prisma.queueItem.create({ data: { songId: songs[0].id, requesterKey: "Guest", createdAt: new Date(1) } });
+  const mood = await prisma.queueItem.create({ data: { songId: songs[1].id, requesterKey: "Admin", loopEligible: true, createdAt: new Date(2) } });
+  const errors = [];
+  player = createPlayerService({
+    prisma, io: { emit: (name, payload) => { if (name === "player:error") errors.push(payload); } },
+    extraPlayerArgs: ["--ao=null"]
+  });
+  try {
+    await player.setLoopQueue(true);
+    await player.ensurePlaying();
+    assert.equal(player.getState().nowPlaying.id, songs[0].id);
+    await sleep(500);
+    await player.seek(29);
+    await waitUntil(() => player.getState().nowPlaying?.id === songs[1].id, "mood track did not start");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: request.id } })).status, "played");
+    await sleep(500);
+    await player.seek(29);
+    await waitUntil(async () => (await prisma.queueItem.findUnique({ where: { id: mood.id } })).status === "playing"
+      && player.getState().positionSeconds < 10, "mood track did not loop");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: request.id } })).status, "played");
+    assert.deepEqual(errors, []);
+  } finally {
+    await player.shutdown();
+    player = null;
+    await prisma.appSetting.deleteMany({ where: { key: "queue.songRepeatMinutes" } });
+  }
+});
+
+test("live playback holds repeats until the configured interval is disabled", { timeout: 30000 }, async () => {
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "playback.lastStarted." } } });
+  setRuntime({ partyDj: null });
+  await prisma.queueItem.create({ data: { songId: songs[0].id, createdAt: new Date(1) } });
+  const repeat = await prisma.queueItem.create({ data: { songId: songs[0].id, createdAt: new Date(2) } });
+  await prisma.queueItem.create({ data: { songId: songs[1].id, createdAt: new Date(3) } });
+  player = createPlayerService({ prisma, io: { emit() {} }, extraPlayerArgs: ["--ao=null"] });
+  try {
+    await player.ensurePlaying();
+    assert.equal(player.getState().nowPlaying.id, songs[0].id);
+    await sleep(500);
+    await player.seek(29);
+    await waitUntil(() => player.getState().nowPlaying?.id === songs[1].id, "eligible song did not play first");
+    assert.equal((await prisma.queueItem.findUnique({ where: { id: repeat.id } })).status, "queued");
+    await player.stop();
+    await prisma.appSetting.upsert({
+      where: { key: "queue.songRepeatMinutes" },
+      create: { key: "queue.songRepeatMinutes", value: "0" },
+      update: { value: "0" }
+    });
+    await player.start();
+    assert.equal(player.getState().nowPlaying.id, songs[0].id);
+  } finally {
+    await player.shutdown();
+    player = null;
+  }
 });

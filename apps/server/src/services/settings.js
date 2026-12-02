@@ -1,5 +1,6 @@
 import { prisma } from "../db.js";
 import { SETTING_KEYS } from "../config.js";
+import { httpError } from "../lib/http.js";
 
 const DEFAULT_AUDIO_OUTPUT_DEVICE_ID = "auto";
 
@@ -45,6 +46,38 @@ export async function getVolumeSetting() {
 
 export async function setVolumeSetting(volume) {
   return setSetting(SETTING_KEYS.volume, String(volume));
+}
+
+export async function getRequesterQueueLimit(db = prisma) {
+  const setting = await db.appSetting.findUnique({ where: { key: SETTING_KEYS.requesterQueueLimit } });
+  if (!setting) return 5;
+  const limit = Number(setting.value);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error("Invalid requester queue limit setting");
+  return limit;
+}
+
+export async function setRequesterQueueLimit(limit) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000)
+    throw httpError(400, "Queue limit must be an integer between 1 and 1000");
+  await setSetting(SETTING_KEYS.requesterQueueLimit, String(limit));
+  return limit;
+}
+
+export async function getSongRepeatMinutes(db = prisma) {
+  const setting = await db.appSetting.findUnique({ where: { key: SETTING_KEYS.songRepeatMinutes } });
+  if (!setting) return 60;
+  const minutes = Number(setting.value);
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080)
+    throw new Error("Invalid song repeat interval setting");
+  return minutes;
+}
+
+export async function setSongRepeatMinutes(minutes) {
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080)
+    throw httpError(400, "Repeat interval must be an integer between 0 and 10080 minutes");
+  await setSetting(SETTING_KEYS.songRepeatMinutes, String(minutes));
+  return minutes;
 }
 
 export async function getActiveMoodId() {

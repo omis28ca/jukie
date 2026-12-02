@@ -3,13 +3,14 @@ import { join } from "node:path";
 import { config } from "../config.js";
 import { prisma } from "../db.js";
 import { httpError, requireObjectBody } from "../lib/http.js";
+import { requireAnnouncementSpeed } from "../lib/announcement-speed.js";
 import { requireAdmin } from "../lib/identity.js";
 import { runtime } from "../runtime.js";
 import { listAudioOutputDevices } from "../services/audio-devices.js";
 import { getSavedClips, getShoutoutHistory, getStationSchedule, markStationQueued, recordShoutout, saveClip, setStationClip, setStationSchedule, synthesizeShoutout } from "../services/dj-voice.js";
 import { ANNOUNCEMENT_DIRECTORY, VOICE_CLIPS_DIRECTORY, SCHEDULED_VOICE_DIRECTORY } from "../services/player.js";
-import { createAnnouncement, deleteAnnouncement, listAnnouncements, updateAnnouncement } from "../services/scheduled-announcements.js";
-import { getAudioOutputSetting, setAudioOutputSetting } from "../services/settings.js";
+import { createAnnouncement, deleteAnnouncement, listAnnouncements, requireAnnouncementInterval, updateAnnouncement } from "../services/scheduled-announcements.js";
+import { getAudioOutputSetting, setAudioOutputSetting, getRequesterQueueLimit, setRequesterQueueLimit, getSongRepeatMinutes, setSongRepeatMinutes } from "../services/settings.js";
 import { describeStorage, setStorageRoot } from "../services/storage.js";
 import { connectWifi, forgetWifi, getWifiStatus, listSavedWifi, scanWifi } from "../services/wifi.js";
 
@@ -79,11 +80,11 @@ export async function adminRoutes(fastify) {
           if (closing || shoutoutBusy || schedulerBusy || scheduledBusy) return;
           scheduledBusy = true;
           try {
-            await runtime.player.playScheduledAnnouncement(join(SCHEDULED_VOICE_DIRECTORY, `${item.id}.mp3`), item.durationSeconds);
+            await runtime.player.playScheduledAnnouncement(join(SCHEDULED_VOICE_DIRECTORY, `${item.id}.mp3`), item.durationSeconds, item.speed);
             await updateAnnouncement(prisma, item.id, (current) => {
               current.playedCount += 1;
               current.enabled = current.repeatCount === null || current.playedCount < current.repeatCount;
-              current.nextAt = new Date(Date.now() + current.intervalMinutes * 60000).toISOString();
+              current.nextAt = new Date(Date.now() + current.intervalSeconds * 1000).toISOString();
               current.lastError = null;
             });
           } catch (error) {
@@ -100,7 +101,7 @@ export async function adminRoutes(fastify) {
           scheduledChecking = false;
         }
       })();
-    }, 5000);
+    }, 1000);
     scheduledTimer.unref?.();
     stationTimer = setInterval(() => {
       if (stationWaiting || shoutoutBusy || schedulerBusy || scheduledBusy || Date.now() < retryAfter) return;
@@ -147,8 +148,8 @@ export async function adminRoutes(fastify) {
   fastify.post("/api/admin/announcements", { preHandler: requireAdmin }, async (request, reply) => {
     const body = requireObjectBody(request.body);
     const item = await editScheduled(() => createAnnouncement({
-      prisma, directory: SCHEDULED_VOICE_DIRECTORY, text: body.text, intervalMinutes: body.intervalMinutes,
-      repeatCount: body.repeatCount, apiKey: config.djVoiceApiKey, voiceId: config.announcementVoiceId
+      prisma, directory: SCHEDULED_VOICE_DIRECTORY, text: body.text, intervalMinutes: body.intervalMinutes, intervalSeconds: body.intervalSeconds,
+      repeatCount: body.repeatCount, speed: body.speed, apiKey: config.djVoiceApiKey, voiceId: config.announcementVoiceId
     }));
     return reply.code(201).send({ announcement: item });
   });
@@ -159,7 +160,22 @@ export async function adminRoutes(fastify) {
       if (body.enabled && item.repeatCount !== null && item.playedCount >= item.repeatCount)
         throw httpError(409, "This announcement has completed its repeat count");
       item.enabled = body.enabled;
-      if (body.enabled) item.nextAt = new Date(Date.now() + item.intervalMinutes * 60000).toISOString();
+      if (body.enabled) item.nextAt = new Date(Date.now() + item.intervalSeconds * 1000).toISOString();
+    })) };
+  });
+  fastify.post("/api/admin/announcements/:id/interval", { preHandler: requireAdmin }, async (request) => {
+    const intervalSeconds = requireAnnouncementInterval(requireObjectBody(request.body).intervalSeconds);
+    return { announcement: await editScheduled(() => updateAnnouncement(prisma, request.params.id, (item) => {
+      item.intervalSeconds = intervalSeconds;
+      delete item.intervalMinutes;
+      if (item.enabled) item.nextAt = new Date(Date.now() + intervalSeconds * 1000).toISOString();
+    })) };
+  });
+  fastify.post("/api/admin/announcements/:id/speed", { preHandler: requireAdmin }, async (request) => {
+    const body = requireObjectBody(request.body);
+    const speed = requireAnnouncementSpeed(body.speed);
+    return { announcement: await editScheduled(() => updateAnnouncement(prisma, request.params.id, (item) => {
+      item.speed = speed;
     })) };
   });
   fastify.delete("/api/admin/announcements/:id", { preHandler: requireAdmin }, async (request) => {
@@ -269,6 +285,22 @@ export async function adminRoutes(fastify) {
     if (pin !== config.adminPin) throw httpError(401, "Incorrect PIN");
 
     return { ok: true };
+  });
+
+  fastify.get("/api/admin/settings/queue-limit", { preHandler: requireAdmin }, async () => ({
+    limit: await getRequesterQueueLimit()
+  }));
+  fastify.post("/api/admin/settings/queue-limit", { preHandler: requireAdmin }, async (request) => ({
+    limit: await setRequesterQueueLimit(requireObjectBody(request.body).limit)
+  }));
+
+  fastify.get("/api/admin/settings/song-repeat", { preHandler: requireAdmin }, async () => ({
+    minutes: await getSongRepeatMinutes()
+  }));
+  fastify.post("/api/admin/settings/song-repeat", { preHandler: requireAdmin }, async (request) => {
+    const minutes = await setSongRepeatMinutes(requireObjectBody(request.body).minutes);
+    await runtime.player.ensurePlaying();
+    return { minutes };
   });
 
   fastify.get("/api/admin/settings/audio-output", { preHandler: requireAdmin }, async () => {

@@ -190,6 +190,7 @@ export async function selectMood(moodId, viewer) {
           songId: entry.songId,
           requestedBy: viewer.name,
           requesterKey: viewer.key,
+          loopEligible: true,
           createdAt: new Date(queuedAt + position)
         }
       });

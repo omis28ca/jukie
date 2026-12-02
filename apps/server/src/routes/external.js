@@ -2,7 +2,7 @@ import { httpError, requireObjectBody } from "../lib/http.js";
 import { createRateLimiter } from "../lib/http.js";
 import { getRequester, requireAdmin } from "../lib/identity.js";
 import { mapSong } from "../lib/serializers.js";
-import { enqueueSong } from "../services/queue.js";
+import { checkRequesterQueueCapacity, enqueueSong } from "../services/queue.js";
 import {
   addYoutubeSong,
   assertVideoId,
@@ -51,6 +51,7 @@ export async function externalRoutes(fastify) {
       return reply.code(201).send({ song: mapSong(existing), item });
     }
 
+    await checkRequesterQueueCapacity(requester);
     if (!requester.isAdmin && !songLimiter(request.ip)) {
       throw httpError(429, "YouTube song limit reached; try again later");
     }

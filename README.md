@@ -48,6 +48,15 @@ library, and a basic four-digit PIN for admin actions.
   [Room Chat](#room-chat)).
 - Pause / resume, skip, and stop / start playback.
 - Set the volume and toggle queue loop.
+- Queue loop repeats songs loaded from a mood or selected by Party DJ. Individually requested songs,
+  including admin requests and YouTube requests, play once and do not become part of the loop.
+- Guests may have up to five waiting songs each by default; admins can change the limit in the
+  Admin drawer. The currently playing song does not count, and admin requests are unlimited.
+  Requesters are identified by their entered name (or IP address when unnamed), so guests sharing
+  a name share the limit. Loading an admin mood and Party DJ selections are not limited.
+- Songs are held for at least 60 minutes after playback before they can play again. Admins can
+  change the interval in Playback (set it to 0 to disable it). It applies to all requesters,
+  moods, looping, and Party DJ; eligible songs play first and held songs remain in the queue.
 
 ### Requester or admin
 
@@ -173,13 +182,19 @@ The Announcements drawer is a separate admin-only feature. Set `ANNOUNCEMENT_VOI
 second ElevenLabs voice ID; it shares `DJ_VOICE_API_KEY` but never uses `DJ_VOICE_ID`. Creating an
 announcement sends its text to ElevenLabs and consumes credits once; saved audio is reused for later plays. Choose an
 interval and either a finite count or indefinite repetition. The first play is due after one
-interval, and later intervals begin after a completed play. When music is paused or idle, the
+interval, and later intervals begin after a completed play. The interval slider covers 5 seconds
+to 60 minutes; adjusting a saved announcement's interval restarts its timer. Older schedules
+longer than 60 minutes remain unchanged until edited. Scheduling checks approximately once per
+second, so playback can start slightly after it is due. When music is paused or idle, the
 announcement waits; a track must have enough remaining time, and crossfades and other voice clips
 take precedence. The clip is mixed into the running mpv through a labelled audio filter
-(`@irdj-announcement`): music is ducked to 15% (about -16.5 dB), the voice is speech-normalized so
-quiet synthesized clips stay intelligible, and removing the filter restores the music at the
+(`@irdj-announcement`): music is ducked to 15% (about -16.5 dB), the voice is speech-normalized
+and boosted by about 3 dB to help quiet synthesized clips stand out, and removing the filter restores the music at the
 currently selected volume. Adding and removing the filter causes a brief (well under a second) dip
 while mpv rebuilds its filter chain. A skipped or interrupted clip is retried and does not count.
+The voice speed can be adjusted per announcement from 0.5× to 1.5×, including for previously saved
+clips; changing speed does not regenerate audio or use credits. Slower clips need more remaining
+time in the song. Existing announcements default to normal speed.
 Disabling and re-enabling restarts the interval. Schedules survive restarts; generated clips are
 stored at `PLAYER_STATE_FILE` with `.scheduled-voices` appended and must be included in backups.
 A completed fixed-count announcement cannot currently be restarted, although its audio remains
@@ -517,12 +532,13 @@ The home screen carries a small live chat so the room can talk without shouting 
   `removed`, `cleared`, `replaced`, or `error`.
 - Requester identity: the name entered on the join screen (sent as the `x-jukebox-user` header),
   with fallback `ip:<request.ip>`.
-- Queue order: tracks flagged `playNext` still play first (FIFO), then the remaining queue is
-  arranged with artist-spacing so the same artist does not play back-to-back when an alternative
-  exists.
+- Queue order: tracks flagged `playNext` play first, alternating between requesters while preserving
+  each requester's order. Remaining tracks use artist-spacing so the same artist does not play
+  back-to-back when an alternative exists. Play now overrides the play-next rotation.
 - Admins can reshuffle the upcoming queue from Home with **Shuffle queue** (keeps `playNext` tracks
   pinned at the front).
-- Loop mode: tracks that finish naturally return to the tail of the queue instead of falling off.
+- Loop mode: mood and Party DJ tracks that finish naturally return to the tail; individual requests
+  play once.
 - Volume: anyone can change it. The last level is saved and restored when the server restarts.
 - Downvoting removes a track immediately (and skips it when it is playing), removes it from the
   active mood, and each person may vote once per queue item.
@@ -577,7 +593,7 @@ Prisma models backed by SQLite.
 
 ### `QueueItem`
 
-- `id`, `songId` (relation to `Song`), `requestedBy`, `requesterKey`, `status`, `playNext`
+- `id`, `songId` (relation to `Song`), `requestedBy`, `requesterKey`, `status`, `playNext`, `loopEligible`
 - `createdAt`, `updatedAt`
 - Indexes: `(status, playNext, createdAt)`, `(status, createdAt)` and `(requesterKey, status)`
 

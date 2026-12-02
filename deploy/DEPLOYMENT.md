@@ -26,11 +26,9 @@ proxies WebSockets and allows large uploads. Preserve these settings when changi
 The `.local` name requires mDNS support on clients; check Avahi and LAN/firewall configuration
 if it does not resolve.
 
-**Important:** The Party DJ release was deployed from local files on top of Git commit `9acc1f1`,
-not from a committed release. The server checkout therefore contains modified and untracked
-production files. Do not run `git pull`, reset, clean, or overwrite them until they are compared
-with the intended release and safely reconciled. The current local worktree may also contain
-uncommitted work. A production backup was retained under
+**Important:** Earlier releases were deployed from local files, leaving modified production files
+in the server checkout. Always compare and reconcile the checkout before pulling or overwriting
+files; the local worktree may also contain uncommitted work. A production backup was retained under
 `/home/pmadmin/irdj-backup-party-dj.YrekgpxD`; it predates Party DJ and is not a substitute for a
 fresh backup. The later announcements deployment also has a private backup at
 `/home/pmadmin/irdj-backup-announcements.uEHJVsJV`.
@@ -161,11 +159,17 @@ until a restart or skip, and the unboosted voice was masked by the ducked music.
 `node --test test/scheduled-announcement-audio.test.js` in `apps/server` (needs mpv and ffmpeg) measures the
 mixed output level rather than player state.
 
-Review schema changes separately. The current Party DJ release requires no Prisma schema change.
-For future releases, use reviewed migrations where provided; this repository currently has no
-tracked migration history and its initial setup uses `npm run prisma:push`. Never blindly run
-`prisma:push` or accept data-loss flags against production. A schema change requires a tested
-backup and an explicit rollback plan.
+Review schema changes separately. This repository has no tracked Prisma migration history, and
+initial setup uses `npm run prisma:push`. Never blindly run `prisma:push` or accept data-loss flags
+against production. A schema change requires a tested backup and an explicit rollback plan.
+
+The queue-loop eligibility update requires `deploy/migrations/20261201-queue-loop-eligibility.sql`
+on an existing database. Stop the service and back up SQLite first. Apply the SQL **once** to the
+configured database (verify the `QueueItem` table does not already have `loopEligible`), regenerate
+the Prisma client with `npm run prisma:generate` in `apps/server`, and then start the updated service.
+Restore the database backup and previous application files if rolling back. The migration defaults
+all existing queue entries to one-time playback because their origins cannot be reliably determined;
+reload the desired mood after upgrading to populate loop-eligible entries.
 
 Start the service and check it:
 

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const skip = process.platform === "win32";
-let directory, prisma, player, song, voice, createPlayerService, setRuntime;
+let directory, prisma, player, song, voice, createPlayerService, buildScheduledAnnouncementFilter, setRuntime;
 
 const METER_ARGS = ["--ao=null", "--af=@meter:lavfi=[asetnsamples=n=4800,astats=metadata=1:reset=1]"];
 
@@ -89,7 +89,7 @@ before(async () => {
     cwd: process.cwd(), env: process.env, stdio: "pipe"
   });
   ({ prisma } = await import("../src/db.js"));
-  ({ createPlayerService } = await import("../src/services/player.js"));
+  ({ createPlayerService, buildScheduledAnnouncementFilter } = await import("../src/services/player.js"));
   ({ setRuntime } = await import("../src/runtime.js"));
   setRuntime({ partyDj: null });
   const songPath = join(directory, "music.wav");
@@ -129,6 +129,67 @@ test("scheduled voice is audible over ducked music, and music returns to its pri
       `music did not return to its level: ${average(afterLevels.slice(3)).toFixed(1)} dB vs ${baseline.toFixed(1)} dB`);
     assert.equal(player.getState().state, "playing");
     assert.equal(player.getState().scheduledAnnouncement, false);
+    assert.deepEqual(errors, []);
+  } finally { meter.close(); }
+});
+
+test("announcement voice boost raises output above the unboosted mix", { timeout: 30000, skip }, async () => {
+  const { meter, baseline } = await startPlayer();
+  try {
+    const playAndMeasure = async () => {
+      const playing = player.playScheduledAnnouncement(voice, 3);
+      await waitUntil(() => player.getState().scheduledAnnouncement, "overlay did not start");
+      await sleep(500);
+      const levels = await meter.sample(500);
+      await playing;
+      return average(levels);
+    };
+    const boosted = await playAndMeasure();
+    const filter = buildScheduledAnnouncementFilter(voice);
+    const unboostedFilter = filter.replace(",volume=1.4[voice]", "[voice]");
+    assert.notEqual(unboostedFilter, filter);
+    const { connectPath } = JSON.parse(await readFile(process.env.PLAYER_STATE_FILE, "utf8"));
+    const socket = createConnection(connectPath);
+    await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+    const command = (args) => new Promise((resolve, reject) => {
+      let buffer = "";
+      function receive(chunk) {
+        buffer += chunk;
+        if (!buffer.includes("\n")) return;
+        socket.off("data", receive);
+        const reply = JSON.parse(buffer.split("\n")[0]);
+        if (reply.error !== "success") reject(new Error(reply.error));
+        else resolve();
+      }
+      socket.on("data", receive);
+      socket.write(JSON.stringify({ command: args }) + "\n");
+    });
+    try {
+      await command(["af", "pre", unboostedFilter]);
+      await sleep(500);
+      const unboosted = average(await meter.sample(500));
+      await command(["af", "remove", "@irdj-announcement"]);
+      assert.ok(boosted > unboosted + 2 && boosted < unboosted + 4,
+        `expected about 3 dB boost: boosted ${boosted.toFixed(1)} dB, unboosted ${unboosted.toFixed(1)} dB`);
+      const restored = average((await meter.sample(800)).slice(3));
+      assert.ok(Math.abs(restored - baseline) < 1.5, "music did not return to baseline");
+    } finally { socket.destroy(); }
+  } finally { meter.close(); }
+});
+
+test("slower voice remains audible longer and restores music afterward", { timeout: 30000, skip }, async () => {
+  const { meter, baseline, errors } = await startPlayer();
+  try {
+    await assert.rejects(player.playScheduledAnnouncement(voice, 20, 0.5), { statusCode: 409 });
+    const playing = player.playScheduledAnnouncement(voice, 2, 0.5);
+    await waitUntil(() => player.getState().scheduledAnnouncement, "overlay did not start");
+    await sleep(2200);
+    const level = average(await meter.sample(400));
+    assert.ok(level > baseline - 6, `slowed voice ended too early: ${level.toFixed(1)} dB`);
+    assert.equal(player.getState().scheduledAnnouncement, true);
+    await playing;
+    const restored = average((await meter.sample(1000)).slice(3));
+    assert.ok(Math.abs(restored - baseline) < 1.5, "music did not return to baseline");
     assert.deepEqual(errors, []);
   } finally { meter.close(); }
 });

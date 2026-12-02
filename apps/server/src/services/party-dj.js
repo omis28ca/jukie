@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { config } from "../config.js";
 import { orderQueuedItems } from "./queue-order.js";
+import { getRepeatBlockedSongIds } from "./song-repeat.js";
 
 const execFileAsync = promisify(execFile);
 const ANALYZER = fileURLToPath(new URL("../dj/analyze.py", import.meta.url));
@@ -279,7 +280,7 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
     return status();
   }
 
-  async function chooseNext(previousSong) {
+  async function chooseNext(previousSong, { currentSongId = null, previousRequesterKey = null } = {}) {
     if (!enabled) return null;
     const [songs, analyses, corrections, recent] = await Promise.all([
       prisma.song.findMany(),
@@ -293,6 +294,7 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
       })
     ]);
     const recentIds = new Set(recent.map((item) => item.songId));
+    const blocked = await getRepeatBlockedSongIds(prisma, songs.map((song) => song.id), currentSongId);
     const byId = new Map();
     for (const row of analyses) {
       try { byId.set(row.key.slice(PREFIX.length), JSON.parse(row.value)); }
@@ -304,13 +306,12 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
       catch (error) { logger.warn?.({ error, key: row.key }, "Invalid Party DJ correction"); }
     }
     const previous = previousSong ? { ...previousSong, analysis: byId.get(previousSong.id) } : null;
-    let candidates = songs.filter((song) => !recentIds.has(song.id) && byId.get(song.id)?.bpm > 0);
-    if (!candidates.length) candidates = songs.filter((song) => song.id !== previousSong?.id && byId.get(song.id)?.bpm > 0);
+    let candidates = songs.filter((song) => !blocked.has(song.id) && !recentIds.has(song.id) && byId.get(song.id)?.bpm > 0);
+    if (!candidates.length) candidates = songs.filter((song) => !blocked.has(song.id) && byId.get(song.id)?.bpm > 0);
     candidates = candidates.map((song) => ({ ...song, analysis: byId.get(song.id) }));
     candidates.sort((a, b) => scoreSong(b, previous) - scoreSong(a, previous));
-    if (!candidates.length) return null;
     const shortlist = candidates.filter((song) => scoreSong(song, previous) >= scoreSong(candidates[0], previous) - 0.5).slice(0, 5);
-    const selected = shortlist[Math.floor(Math.random() * shortlist.length)];
+    const selected = shortlist[Math.floor(Math.random() * shortlist.length)] ?? null;
     // Recheck the queue after the scan so a newly arrived guest request wins.
     return prisma.$transaction(async (tx) => {
       const queued = await tx.queueItem.findMany({
@@ -318,9 +319,14 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         include: { song: true }
       });
-      if (queued.length || !enabled) return orderQueuedItems(queued, { previousArtist: previousSong?.artist })[0] ?? null;
+      const blockedNow = await getRepeatBlockedSongIds(tx, [...queued.map((item) => item.songId), ...(selected ? [selected.id] : [])], currentSongId);
+      const eligible = orderQueuedItems(queued.filter((item) => !blockedNow.has(item.songId)), {
+        previousArtist: previousSong?.artist, previousRequesterKey
+      })[0];
+      if (eligible || !enabled) return eligible ?? null;
+      if (!selected || blockedNow.has(selected.id)) return null;
       return tx.queueItem.create({
-        data: { songId: selected.id, requestedBy: "Party DJ", requesterKey: "party-dj" },
+        data: { songId: selected.id, requestedBy: "Party DJ", requesterKey: "party-dj", loopEligible: true },
         include: { song: true }
       });
     });

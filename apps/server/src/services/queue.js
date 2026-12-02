@@ -3,8 +3,9 @@ import { prisma } from "../db.js";
 import { httpError } from "../lib/http.js";
 import { mapHistoryItem, mapQueueItem } from "../lib/serializers.js";
 import { runtime } from "../runtime.js";
-import { getActiveMoodId } from "./settings.js";
+import { getActiveMoodId, getRequesterQueueLimit } from "./settings.js";
 import { orderQueuedItems } from "./queue-order.js";
+import { getRepeatBlockedSongIds } from "./song-repeat.js";
 
 /** Statuses of tracks that actually reached the speakers, newest first in the history feed. */
 export const HISTORY_STATUSES = ["played", "skipped"];
@@ -50,7 +51,10 @@ export async function getActiveQueueRaw() {
 export function snapshotQueue(rawItems, viewer = null) {
   const nowPlaying = rawItems.find((item) => item.status === "playing") || null;
   const queued = rawItems.filter((item) => item.status === "queued");
-  const orderedQueued = orderQueuedItems(queued, { previousArtist: nowPlaying?.song?.artist });
+  const orderedQueued = orderQueuedItems(queued, {
+    previousArtist: nowPlaying?.song?.artist,
+    previousRequesterKey: nowPlaying?.requesterKey ?? runtime.player?.getLastRequesterKey?.()
+  });
 
   return {
     queue: orderedQueued.map((item) => mapQueueItem(item, viewer)),
@@ -84,6 +88,19 @@ function assertActive(item) {
   }
 }
 
+async function assertRequesterCapacity(db, viewer) {
+  if (viewer.isAdmin) return;
+  const limit = await getRequesterQueueLimit(db);
+  const queued = await db.queueItem.count({ where: { status: "queued", requesterKey: viewer.key } });
+  if (queued >= limit) throw httpError(429, `You can have at most ${limit} songs waiting in the queue`);
+}
+
+export async function checkRequesterQueueCapacity(viewer) {
+  await assertRequesterCapacity(prisma, viewer);
+}
+
+let enqueueChain = Promise.resolve();
+
 export async function enqueueSong({ songId, viewer, playNext = false }) {
   const normalizedSongId = typeof songId === "string" ? songId.trim() : "";
   if (!normalizedSongId) throw httpError(400, "songId is required");
@@ -92,15 +109,15 @@ export async function enqueueSong({ songId, viewer, playNext = false }) {
   const song = await prisma.song.findUnique({ where: { id: normalizedSongId }, select: { id: true } });
   if (!song) throw httpError(404, "Song not found");
 
-  const item = await prisma.queueItem.create({
-    data: {
-      songId: normalizedSongId,
-      requestedBy: viewer.name,
-      requesterKey: viewer.key,
-      playNext
-    },
-    include: { song: true, votes: true }
-  });
+  const operation = enqueueChain.then(() => prisma.$transaction(async (tx) => {
+    await assertRequesterCapacity(tx, viewer);
+    return tx.queueItem.create({
+      data: { songId: normalizedSongId, requestedBy: viewer.name, requesterKey: viewer.key, playNext },
+      include: { song: true, votes: true }
+    });
+  }));
+  enqueueChain = operation.then(() => {}, () => {});
+  const item = await operation;
 
   await runtime.realtime.broadcastQueue();
   await runtime.player.ensurePlaying();
@@ -232,6 +249,10 @@ export async function playNow(queueItemId, viewer) {
   assertActive(item);
 
   if (item.status === "playing") return { ok: true, alreadyPlaying: true };
+
+  const current = await getPlayingItem();
+  const blocked = await getRepeatBlockedSongIds(prisma, [item.songId], current?.songId);
+  if (blocked.has(item.songId)) throw httpError(409, "This song is waiting for its repeat interval");
 
   await prisma.queueItem.update({
     where: { id: item.id },

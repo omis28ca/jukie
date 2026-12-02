@@ -86,7 +86,8 @@ export const useYoutubeStore = defineStore('youtube', {
       }
       if (!mySongJobs.delete(job.id)) return;
       const ui = useUiStore();
-      if (job.status === 'completed') ui.success(`Added “${job.title || 'song'}” to the queue`);
+      if (job.status === 'completed' && job.queueFailures) ui.error(job.message || 'The song was downloaded, but a playback request could not be queued');
+      else if (job.status === 'completed') ui.success(`Added “${job.title || 'song'}” to the queue`);
       else if (job.status === 'failed') ui.error(job.error || 'The YouTube download failed');
     },
     async search(query) {

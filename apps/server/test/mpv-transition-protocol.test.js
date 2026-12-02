@@ -13,7 +13,7 @@ test("mpv plays an overlap and an offset incoming track through one audio output
   const ipc = config.isWindows ? `irdj-transition-${process.pid}-${Date.now()}` : join(directory, "mpv.sock");
   const connectPath = config.isWindows ? `\\\\.\\pipe\\${ipc}` : ipc;
   const files = ["outgoing", "overlap", "incoming"].map((name) => join(directory, `${name}.wav`));
-  let process;
+  let mpvProcess;
   let socket;
   try {
     for (const [index, path] of files.entries()) {
@@ -22,11 +22,11 @@ test("mpv plays an overlap and an offset incoming track through one audio output
         "-c:a", "pcm_s16le", path
       ], { stdio: "pipe" });
     }
-    process = spawn(config.playerExec, [
+    mpvProcess = spawn(config.playerExec, [
       "--no-config", "--no-video", "--really-quiet", "--ao=null",
       `--input-ipc-server=${ipc}`, files[0]
     ], { stdio: "ignore" });
-    const exited = new Promise((resolve) => process.once("close", resolve));
+    const exited = new Promise((resolve) => mpvProcess.once("close", resolve));
     for (let attempt = 0; attempt < 100 && !socket; attempt += 1) {
       try {
         socket = await new Promise((resolve, reject) => {
@@ -89,7 +89,12 @@ test("mpv plays an overlap and an offset incoming track through one audio output
     }
     await waitForPath(files[0]);
     await command(["loadfile", files[1], "append"]);
-    await command(["loadfile", files[2], "append", { start: "6", speed: "1.02" }]);
+    try {
+      await command(["loadfile", files[2], "append", { start: "6", speed: "1.02" }]);
+    } catch (error) {
+      if (error.message !== "invalid parameter") throw error;
+      await command(["loadfile", files[2], "append", -1, { start: "6", speed: "1.02" }]);
+    }
     await command(["playlist-next", "force"]);
     await waitForPath(files[1]);
     await waitForPosition();
@@ -109,9 +114,9 @@ test("mpv plays an overlap and an offset incoming track through one audio output
     assert.equal(await exited, 0);
   } finally {
     socket?.destroy();
-    if (process && process.exitCode === null) {
-      process.kill();
-      await new Promise((resolve) => process.once("close", resolve));
+    if (mpvProcess && mpvProcess.exitCode === null) {
+      mpvProcess.kill();
+      await new Promise((resolve) => mpvProcess.once("close", resolve));
     }
     await rm(directory, { recursive: true, force: true });
   }

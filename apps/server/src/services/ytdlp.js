@@ -826,18 +826,24 @@ export async function addYoutubeSong({ videoId, title, channel, viewer, playNext
       job.title = song.title;
       job.fileCount = 1;
       job.progressPercent = 100;
-      job.status = "completed";
       job.message = job.requests.length
         ? `Added “${song.title}” to the library; playback requests are being queued`
         : `Added “${song.title}” to the library`;
 
+      let queueFailures = 0;
       for (const entry of job.requests) {
         try {
           await enqueueSong({ songId: song.id, viewer: entry.viewer, playNext: entry.playNext });
         } catch (error) {
+          queueFailures += 1;
           runtime.logger?.error?.({ jobId: job.id, error }, "Downloaded YouTube song could not be queued");
         }
       }
+      if (queueFailures) {
+        job.queueFailures = queueFailures;
+        job.message = `Added “${song.title}” to the library, but ${queueFailures} playback request(s) could not be queued`;
+      }
+      job.status = "completed";
       runtime.logger?.info?.({ jobId: job.id, songId: song.id, videoId: job.videoId }, "YouTube song added");
     } catch (error) {
       job.status = job.cancelled ? "cancelled" : "failed";

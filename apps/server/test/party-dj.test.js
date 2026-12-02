@@ -107,6 +107,7 @@ test("DJ yields to guest requests and avoids recently played tracks", async () =
   const automatic = await dj.chooseNext(songs[0]);
   assert.equal(automatic.songId, songs[1].id);
   assert.equal(automatic.requestedBy, "Party DJ");
+  assert.equal(automatic.loopEligible, true);
   await prisma.queueItem.update({ where: { id: automatic.id }, data: { status: "played" } });
 });
 
@@ -141,4 +142,23 @@ test("admin corrections are validated, applied safely, and resettable", async ()
   assert.equal(reset.json().effective.bpm, 120);
   assert.deepEqual((await dj.getAnalysis(songs[0].id)).beatSeconds, [0, 0.5]);
   assert.equal((await app.inject({ method: "GET", url: "/api/admin/party-dj/analysis/missing", headers })).statusCode, 404);
+});
+
+test("Party DJ does not bypass the repeat interval when all analyzed songs are recent", async () => {
+  await prisma.queueItem.deleteMany();
+  for (const song of songs) {
+    await prisma.queueItem.create({ data: { songId: song.id, status: "played" } });
+  }
+  await dj.setEnabled(true);
+  assert.equal(await dj.chooseNext(songs[0]), null);
+  const waiting = await prisma.queueItem.create({ data: { songId: songs[1].id, requesterKey: "guest" } });
+  assert.equal(await dj.chooseNext(songs[0]), null);
+  assert.equal((await prisma.queueItem.findUnique({ where: { id: waiting.id } })).status, "queued");
+  await prisma.appSetting.upsert({
+    where: { key: "queue.songRepeatMinutes" },
+    create: { key: "queue.songRepeatMinutes", value: "0" },
+    update: { value: "0" }
+  });
+  assert.equal((await dj.chooseNext(songs[0])).id, waiting.id);
+  await dj.setEnabled(false);
 });

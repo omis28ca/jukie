@@ -18,16 +18,43 @@ function artistAwareOrder(items, previousArtist = "") {
   return ordered;
 }
 
+function staggerPlayNext(items, previousRequesterKey) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = item.requesterKey || "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  const keys = [...groups.keys()];
+  const previous = keys.indexOf(previousRequesterKey);
+  if (previous >= 0) keys.push(...keys.splice(0, previous + 1));
+  const ordered = [];
+  while (keys.length) {
+    for (let index = 0; index < keys.length;) {
+      const group = groups.get(keys[index]);
+      ordered.push(group.shift());
+      if (!group.length) keys.splice(index, 1);
+      else index += 1;
+    }
+  }
+  return ordered;
+}
+
 /**
  * Queue policy:
- * 1) `playNext` tracks still win and keep their FIFO order.
+ * 1) `playNext` tracks win and rotate between requesters, preserving each requester's order.
  * 2) Guest requests precede automatic DJ picks. Within each group, avoid consecutive artists.
  */
-export function orderQueuedItems(items, { previousArtist = "" } = {}) {
+export function orderQueuedItems(items, { previousArtist = "", previousRequesterKey = null } = {}) {
   const queue = Array.isArray(items) ? items : [];
-  const playNext = queue
+  const sortedPlayNext = queue
     .filter((item) => item.playNext)
     .sort((a, b) => Number(new Date(a.createdAt)) - Number(new Date(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
+  const immediate = sortedPlayNext.filter((item) => Number(new Date(item.createdAt)) === 0);
+  const playNext = [...immediate, ...staggerPlayNext(
+    sortedPlayNext.filter((item) => Number(new Date(item.createdAt)) !== 0),
+    immediate.length ? immediate[immediate.length - 1].requesterKey : previousRequesterKey
+  )];
   const regular = queue.filter((item) => !item.playNext);
 
   const orderedRegular = [...regular].sort(

@@ -62,6 +62,32 @@ after(async () => {
   if (tempDir) await rm(tempDir, { recursive: true, force: true });
 });
 
+test("song repeat interval is admin-only and follows playback history", async () => {
+  const { getRepeatBlockedSongIds, recordSongStart } = await import("../src/services/song-repeat.js");
+  const { setRuntime } = await import("../src/runtime.js");
+  setRuntime({ player: { ensurePlaying: async () => {} } });
+  const url = "/api/admin/settings/song-repeat";
+  assert.equal((await app.inject({ method: "GET", url, headers: guest })).statusCode, 401);
+  assert.equal((await app.inject({ method: "POST", url, headers: guest, payload: { minutes: 1 } })).statusCode, 401);
+  assert.equal((await app.inject({ method: "GET", url, headers: admin })).json().minutes, 60);
+  for (const minutes of [-1, 1.5, 10081, "60"]) {
+    assert.equal((await app.inject({ method: "POST", url, headers: admin, payload: { minutes } })).statusCode, 400);
+  }
+  await recordSongStart(prisma, song.id);
+  assert.ok((await getRepeatBlockedSongIds(prisma, [song.id])).has(song.id));
+  assert.equal((await app.inject({ method: "POST", url, headers: admin, payload: { minutes: 1 } })).statusCode, 200);
+  const key = `playback.lastStarted.${song.id}`;
+  await prisma.appSetting.update({ where: { key }, data: { value: new Date(Date.now() - 61000).toISOString() } });
+  assert.equal((await getRepeatBlockedSongIds(prisma, [song.id])).has(song.id), false);
+  await prisma.queueItem.create({ data: { songId: song.id, status: "skipped" } });
+  assert.ok((await getRepeatBlockedSongIds(prisma, [song.id])).has(song.id));
+  assert.equal((await app.inject({ method: "POST", url, headers: admin, payload: { minutes: 0 } })).statusCode, 200);
+  assert.equal((await getRepeatBlockedSongIds(prisma, [song.id])).has(song.id), false);
+  assert.equal((await getRepeatBlockedSongIds(prisma, [song.id], song.id)).has(song.id), false);
+  await prisma.queueItem.deleteMany();
+  await prisma.appSetting.deleteMany({ where: { key: { in: [key, "queue.songRepeatMinutes"] } } });
+});
+
 test("DJ voice generation is admin-only and validates input", async () => {
   const { setRuntime } = await import("../src/runtime.js");
   let queued = 0;
@@ -167,9 +193,55 @@ test("mood generation preview requires admin", async () => {
   }
 });
 
+test("requester queue limits are configurable, atomic, and do not limit admins", async () => {
+  const { setRuntime } = await import("../src/runtime.js");
+  setRuntime({ player: { start: async () => {}, ensurePlaying: async () => {} } });
+  const settings = "/api/admin/settings/queue-limit";
+  const enqueue = (headers) => app.inject({ method: "POST", url: "/api/queue", headers, payload: { songId: song.id } });
+  try {
+    assert.equal((await app.inject({ method: "GET", url: settings, headers: guest })).statusCode, 401);
+    assert.equal((await app.inject({ method: "POST", url: settings, headers: guest, payload: { limit: 3 } })).statusCode, 401);
+    assert.equal((await app.inject({ method: "GET", url: settings, headers: admin })).json().limit, 5);
+    for (const limit of [0, 1001, 1.5, "5"]) {
+      assert.equal((await app.inject({ method: "POST", url: settings, headers: admin, payload: { limit } })).statusCode, 400);
+    }
+    await prisma.queueItem.create({ data: { songId: song.id, requesterKey: "Guest", status: "playing" } });
+    const responses = await Promise.all(Array.from({ length: 8 }, () => enqueue(guest)));
+    assert.equal(responses.filter((response) => response.statusCode === 201).length, 5);
+    assert.equal(responses.filter((response) => response.statusCode === 429).length, 3);
+    assert.match(responses.find((response) => response.statusCode === 429).json().message, /5 songs waiting/);
+    assert.equal((await enqueue({ "x-jukebox-user": "Other" })).statusCode, 201);
+    for (let i = 0; i < 7; i += 1) assert.equal((await enqueue(admin)).statusCode, 201);
+    assert.equal(await prisma.queueItem.count({ where: { status: "queued", loopEligible: true } }), 0);
+    const waiting = await prisma.queueItem.findFirstOrThrow({ where: { requesterKey: "Guest", status: "queued" } });
+    assert.equal((await app.inject({ method: "DELETE", url: `/api/queue/${waiting.id}`, headers: guest })).statusCode, 200);
+    assert.equal((await enqueue(guest)).statusCode, 201);
+    assert.equal((await app.inject({ method: "POST", url: settings, headers: admin, payload: { limit: 2 } })).json().limit, 2);
+    assert.equal((await enqueue(guest)).statusCode, 429);
+    const videoId = "abcdefghijk";
+    await prisma.song.update({ where: { id: song.id }, data: { sourceProvider: "youtube", sourceId: videoId } });
+    const youtube = await app.inject({ method: "POST", url: "/api/external/youtube/songs", headers: admin,
+      payload: { videoId } });
+    assert.equal(youtube.statusCode, 201);
+    assert.equal((await prisma.queueItem.findFirstOrThrow({
+      where: { songId: song.id, requesterKey: "Admin", status: "queued" },
+      orderBy: { createdAt: "desc" }
+    })).loopEligible, false);
+    assert.equal((await app.inject({ method: "POST", url: "/api/external/youtube/songs", headers: guest,
+      payload: { videoId } })).statusCode, 429);
+    assert.equal((await app.inject({ method: "POST", url: "/api/external/youtube/songs", headers: guest,
+      payload: { videoId: "zzzzzzzzzzz" } })).statusCode, 429);
+  } finally {
+    await prisma.queueItem.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: "queue.requesterLimit" } });
+    await prisma.song.update({ where: { id: song.id }, data: { sourceProvider: null, sourceId: null } });
+  }
+});
+
 test("scheduled announcement endpoints require admin", async () => {
   for (const [method, url] of [["GET", "/api/admin/announcements"], ["POST", "/api/admin/announcements"],
-    ["POST", "/api/admin/announcements/123/enabled"], ["DELETE", "/api/admin/announcements/123"]]) {
+    ["POST", "/api/admin/announcements/123/enabled"], ["POST", "/api/admin/announcements/123/speed"],
+    ["POST", "/api/admin/announcements/123/interval"], ["DELETE", "/api/admin/announcements/123"]]) {
     const response = await app.inject({ method, url, headers: guest, ...(method === "POST" ? { payload: {} } : {}) });
     assert.equal(response.statusCode, 401);
   }
@@ -186,13 +258,68 @@ test("invalid saved announcement records are rejected", async () => {
     intervalMinutes: 1, repeatCount: null, playedCount: 0, enabled: true,
     nextAt: new Date().toISOString(), lastError: null };
   const read = (items) => listAnnouncements({ appSetting: { findUnique: async () => ({ value: JSON.stringify(items) }) } });
-  assert.deepEqual(await read([valid]), [valid]);
+  assert.deepEqual(await read([valid]), [{ ...valid, speed: 1, intervalSeconds: 60 }]);
   for (const bad of [
     { ...valid, id: "../outside" }, { ...valid, durationSeconds: 121 },
     { ...valid, nextAt: "not a date" }, { ...valid, intervalMinutes: 0 },
-    { ...valid, repeatCount: 1, playedCount: 1 }, { ...valid, lastError: {} }
+    { ...valid, repeatCount: 1, playedCount: 1 }, { ...valid, lastError: {} }, { ...valid, speed: 0.4 },
+    { ...valid, intervalSeconds: 4 }, { ...valid, intervalSeconds: 86401 }
   ]) await assert.rejects(read([bad]), /Invalid announcement schedule/);
   await assert.rejects(read([valid, valid]), /Invalid announcement schedule/);
+});
+
+test("saved announcement intervals support seconds and preserve legacy schedules", async () => {
+  const { requireAnnouncementInterval } = await import("../src/services/scheduled-announcements.js");
+  assert.equal(requireAnnouncementInterval(5), 5);
+  assert.equal(requireAnnouncementInterval(3600), 3600);
+  for (const value of [4, 3601, 5.5, "5", null]) assert.throws(() => requireAnnouncementInterval(value), { statusCode: 400 });
+  const id = "b9d1c26c-f489-4a2d-b3c8-33209822b88e";
+  const item = { id, text: "Test", durationSeconds: 2, intervalMinutes: 120, repeatCount: null, playedCount: 0,
+    enabled: false, nextAt: new Date().toISOString(), lastError: null };
+  await prisma.appSetting.upsert({ where: { key: "announcements.schedules" },
+    create: { key: "announcements.schedules", value: JSON.stringify([item]) }, update: { value: JSON.stringify([item]) } });
+  try {
+    let response = await app.inject({ method: "GET", url: "/api/admin/announcements", headers: admin });
+    assert.equal(response.json().announcements[0].intervalSeconds, 7200);
+    const url = `/api/admin/announcements/${id}/interval`;
+    for (const intervalSeconds of [4, 3601, 5.5, "5", null]) {
+      response = await app.inject({ method: "POST", url, headers: admin, payload: { intervalSeconds } });
+      assert.equal(response.statusCode, 400);
+    }
+    response = await app.inject({ method: "POST", url, headers: admin, payload: { intervalSeconds: 5 } });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json().announcement.intervalSeconds, 5);
+    response = await app.inject({ method: "POST", url: `/api/admin/announcements/${id}/enabled`, headers: admin, payload: { enabled: true } });
+    assert.equal(response.statusCode, 200);
+    const delay = Date.parse(response.json().announcement.nextAt) - Date.now();
+    assert.ok(delay > 4000 && delay <= 5000, `unexpected first-play delay ${delay}`);
+  } finally { await prisma.appSetting.deleteMany({ where: { key: "announcements.schedules" } }); }
+});
+
+test("saved announcement speed can be adjusted without synthesis", async () => {
+  const id = "b9d1c26c-f489-4a2d-b3c8-33209822b88e";
+  const item = { id, text: "Test", durationSeconds: 2, intervalMinutes: 1, repeatCount: null, playedCount: 0,
+    enabled: false, nextAt: new Date().toISOString(), lastError: null };
+  await prisma.appSetting.upsert({ where: { key: "announcements.schedules" },
+    create: { key: "announcements.schedules", value: JSON.stringify([item]) }, update: { value: JSON.stringify([item]) } });
+  const previousFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => { requests += 1; throw new Error("unexpected synthesis"); };
+  try {
+    const url = `/api/admin/announcements/${id}/speed`;
+    for (const speed of [0, 0.49, 1.51, "0.8", null]) {
+      assert.equal((await app.inject({ method: "POST", url, headers: admin, payload: { speed } })).statusCode, 400);
+    }
+    const response = await app.inject({ method: "POST", url, headers: admin, payload: { speed: 0.8 } });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.json().announcement.speed, 0.8);
+    const saved = (await app.inject({ method: "GET", url: "/api/admin/announcements", headers: admin })).json().announcements[0];
+    assert.equal(saved.speed, 0.8);
+    assert.equal(requests, 0);
+  } finally {
+    globalThis.fetch = previousFetch;
+    await prisma.appSetting.deleteMany({ where: { key: "announcements.schedules" } });
+  }
 });
 
 test("unsupported storage paths are rejected before voice synthesis", async () => {
@@ -218,7 +345,7 @@ test("scheduler waits for playing music and stops after the requested play count
   let plays = 0;
   setRuntime({ player: {
     getState: () => ({ state, nowPlaying: { id: song.id }, transition: null, announcement: null }),
-    playScheduledAnnouncement: async () => { plays += 1; }
+    playScheduledAnnouncement: async (_path, _duration, speed) => { assert.equal(speed, 1); plays += 1; }
   } });
   try {
     await new Promise((resolve) => setTimeout(resolve, 6000));
@@ -235,6 +362,39 @@ test("scheduler waits for playing music and stops after the requested play count
     assert.equal(plays, 1);
     assert.equal(result.playedCount, 1);
     assert.equal(result.enabled, false);
+  } finally {
+    await prisma.appSetting.deleteMany({ where: { key: "announcements.schedules" } });
+    setRuntime({ player: { start: async () => {}, ensurePlaying: async () => {} } });
+  }
+});
+
+test("scheduler repeats at five-second intervals using the stored speed", { timeout: 15000 }, async () => {
+  const { setRuntime } = await import("../src/runtime.js");
+  const id = "b9d1c26c-f489-4a2d-b3c8-33209822b88e";
+  const item = { id, text: "Test", durationSeconds: 2, intervalSeconds: 5, speed: 0.8, repeatCount: 2, playedCount: 0,
+    enabled: true, nextAt: new Date(Date.now() - 1000).toISOString(), lastError: null };
+  await prisma.appSetting.upsert({ where: { key: "announcements.schedules" },
+    create: { key: "announcements.schedules", value: JSON.stringify([item]) }, update: { value: JSON.stringify([item]) } });
+  const plays = [];
+  setRuntime({ player: {
+    getState: () => ({ state: "playing", nowPlaying: { id: song.id }, transition: null, announcement: null }),
+    playScheduledAnnouncement: async (_path, _duration, speed) => { plays.push({ at: Date.now(), speed }); }
+  } });
+  try {
+    const deadline = Date.now() + 10000;
+    let result;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const row = await prisma.appSetting.findUnique({ where: { key: "announcements.schedules" } });
+      result = JSON.parse(row.value)[0];
+      if (!result.enabled) break;
+    }
+    assert.equal(result.playedCount, 2);
+    assert.equal(plays.length, 2);
+    assert.equal(plays[0].speed, 0.8);
+    assert.equal(plays[1].speed, 0.8);
+    const elapsed = plays[1].at - plays[0].at;
+    assert.ok(elapsed >= 5000 && elapsed < 7000, `unexpected repeat delay ${elapsed}`);
   } finally {
     await prisma.appSetting.deleteMany({ where: { key: "announcements.schedules" } });
     setRuntime({ player: { start: async () => {}, ensurePlaying: async () => {} } });
@@ -327,4 +487,5 @@ test("loading a mood requires admin and guests can still browse", async () => {
   const queued = await prisma.queueItem.findMany({ where: { status: "queued" } });
   assert.equal(queued.length, 1);
   assert.equal(queued[0].requestedBy, "Admin");
+  assert.equal(queued[0].loopEligible, true);
 });

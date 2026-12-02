@@ -7,7 +7,9 @@ import { config } from "../config.js";
 import { mapSong } from "../lib/serializers.js";
 import { httpError } from "../lib/http.js";
 import { requireSupportedAnnouncementPath } from "../lib/announcement-path.js";
+import { requireAnnouncementSpeed } from "../lib/announcement-speed.js";
 import { orderQueuedItems } from "./queue-order.js";
+import { getRepeatBlockedSongIds, recordSongStart } from "./song-repeat.js";
 import { runtime } from "../runtime.js";
 import { planTransition } from "../dj/transition-plan.js";
 import { renderTransition } from "../dj/render-transition.js";
@@ -49,16 +51,18 @@ export const SCHEDULED_VOICE_DIRECTORY = `${PLAYER_STATE_PATH}.scheduled-voices`
 export const SCHEDULED_ANNOUNCEMENT_FILTER_LABEL = "irdj-announcement";
 // Music level under a scheduled announcement (-16.5 dB).
 const SCHEDULED_ANNOUNCEMENT_MUSIC_GAIN = 0.15;
+const SCHEDULED_ANNOUNCEMENT_VOICE_GAIN = 1.4;
 
 /**
  * mpv `af` entry that ducks the music and mixes the announcement over it. Synthesized voices are often
  * much quieter than the music (about -26 dB mean), so speechnorm lifts each clip to a consistent speech
  * level and alimiter keeps the summed signal from clipping.
  */
-export function buildScheduledAnnouncementFilter(path) {
+export function buildScheduledAnnouncementFilter(path, speed = 1) {
   requireSupportedAnnouncementPath(path);
+  requireAnnouncementSpeed(speed);
   return `@${SCHEDULED_ANNOUNCEMENT_FILTER_LABEL}:lavfi=[volume=${SCHEDULED_ANNOUNCEMENT_MUSIC_GAIN}[music];` +
-    `amovie='${path}',asetpts=PTS-STARTPTS,speechnorm=e=12.5:r=0.0001:l=1[voice];` +
+    `amovie='${path}',asetpts=PTS-STARTPTS,atempo=${speed},speechnorm=e=12.5:r=0.0001:l=1,volume=${SCHEDULED_ANNOUNCEMENT_VOICE_GAIN}[voice];` +
     "[music][voice]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=0]";
 }
 
@@ -174,8 +178,10 @@ export function createPlayerService({
   let preferredAudioOutputDeviceId = DEFAULT_AUDIO_OUTPUT_DEVICE_ID;
   let lastPlayedArtist = "";
   let lastPlayedSong = null;
+  let lastRequesterKey = null;
   let activeItemId = null;
   let transitionTimer = null;
+  let repeatRetryTimer = null;
   let transitionPreparation = null;
   let preparedTransition = null;
   let activeTransition = null;
@@ -260,6 +266,7 @@ export function createPlayerService({
       if (!mpvSocket || mpvSocket.destroyed) {
         return reject(new Error("mpv IPC socket not available"));
       }
+
       const id = nextRequestId++;
       const timeout = setTimeout(() => {
         pendingRequests.delete(id);
@@ -268,6 +275,15 @@ export function createPlayerService({
       pendingRequests.set(id, { resolve, reject, timeout });
       mpvSocket.write(JSON.stringify({ command, request_id: id }) + "\n");
     });
+  }
+
+  async function loadFileWithOptions(path, flags, options) {
+    try {
+      await sendCommand(["loadfile", path, flags, options]);
+    } catch (error) {
+      if (error.message !== "mpv command failed: invalid parameter") throw error;
+      await sendCommand(["loadfile", path, flags, -1, options]);
+    }
   }
 
   function handleIpcLine(line) {
@@ -444,6 +460,7 @@ export function createPlayerService({
     if (!transition || !mpvSocket) return;
     const path = await sendCommand(["get_property", "path"]);
     if (activeTransition !== transition || path !== transition.next.song.path) return;
+    await recordSongStart(prisma, transition.outgoing.songId);
     activeTransition = null;
     elapsedBeforePauseSec = transition.incomingOffset;
     playbackStartedAtMs = state === "playing" ? Date.now() : null;
@@ -461,8 +478,11 @@ export function createPlayerService({
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         include: { song: true }
       });
-      const next = orderQueuedItems(queued, { previousArtist: outgoing.song?.artist })[0]
-        ?? await runtime.partyDj.chooseNext(outgoing.song);
+      const blocked = await getRepeatBlockedSongIds(prisma, queued.map((item) => item.songId), outgoing.songId);
+      const next = orderQueuedItems(queued.filter((item) => !blocked.has(item.songId)), {
+        previousArtist: outgoing.song?.artist, previousRequesterKey: outgoing.requesterKey
+      })[0]
+        ?? await runtime.partyDj.chooseNext(outgoing.song, { currentSongId: outgoing.songId, previousRequesterKey: outgoing.requesterKey });
       if (!next || generation !== transitionGeneration || abort.signal.aborted) return;
       const [outgoingAnalysis, incomingAnalysis] = await Promise.all([
         runtime.partyDj.getAnalysis(outgoing.song.id),
@@ -506,10 +526,10 @@ export function createPlayerService({
 
     await sendCommand(["loadfile", outputPath, "append"]);
     try {
-      await sendCommand(["loadfile", next.song.path, "append", {
+      await loadFileWithOptions(next.song.path, "append", {
         start: String(plan.incomingStart + plan.duration * plan.speed),
         speed: String(plan.speed)
-      }]);
+      });
       const committed = await prisma.$transaction(async (tx) => {
         if (isStopping || isQueueStopped || announcement || overlay || !runtime.partyDj?.isEnabled()) return false;
         const queued = await tx.queueItem.findMany({
@@ -517,7 +537,10 @@ export function createPlayerService({
           orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           include: { song: true }
         });
-        if (orderQueuedItems(queued, { previousArtist: outgoing.song?.artist })[0]?.id !== next.id) return false;
+        const blocked = await getRepeatBlockedSongIds(tx, queued.map((item) => item.songId), outgoing.songId);
+        if (orderQueuedItems(queued.filter((item) => !blocked.has(item.songId)), {
+          previousArtist: outgoing.song?.artist, previousRequesterKey: outgoing.requesterKey
+        })[0]?.id !== next.id) return false;
         const claimed = await tx.queueItem.updateMany({
           where: { id: next.id, status: "queued" },
           data: { status: "playing", playNext: false }
@@ -525,7 +548,7 @@ export function createPlayerService({
         if (!claimed.count) return false;
         const completed = await tx.queueItem.updateMany({
           where: { id: outgoing.id, status: "playing" },
-          data: isLoopQueueEnabled
+          data: isLoopQueueEnabled && outgoing.loopEligible
             ? { status: "queued", playNext: false, createdAt: new Date() }
             : { status: "played" }
         });
@@ -567,6 +590,7 @@ export function createPlayerService({
       activeItemId = next.id;
       lastPlayedArtist = outgoing.song?.artist || "";
       lastPlayedSong = outgoing.song;
+      lastRequesterKey = outgoing.requesterKey;
       elapsedBeforePauseSec = 0;
       playbackStartedAtMs = Date.now();
       positionRate = plan.speed;
@@ -581,6 +605,14 @@ export function createPlayerService({
         positionRate = 1;
         activeTransition = null;
         throw error;
+      }
+      try {
+        await prisma.$transaction(async (tx) => {
+          await recordSongStart(tx, outgoing.songId);
+          await recordSongStart(tx, next.songId);
+        });
+      } catch (error) {
+        io.emit("player:error", { message: `Failed to record transition playback: ${error.message}` });
       }
       io.emit("player:now-playing", mapSong(next.song));
       emitState();
@@ -667,11 +699,13 @@ export function createPlayerService({
     }
   }
 
-  async function playScheduledAnnouncement(path, durationSeconds) {
+  async function playScheduledAnnouncement(path, durationSeconds, speed = 1) {
     if (overlay || announcement || state !== "playing" || !mpvSocket || !currentQueueItem || activeTransition)
       throw httpError(409, "Music must be playing outside another announcement or crossfade");
     if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 120)
       throw httpError(400, "Announcement audio duration must be between 0 and 120 seconds");
+    requireAnnouncementSpeed(speed);
+    durationSeconds /= speed;
     const remaining = Number(currentQueueItem.song?.duration) - getUnroundedPositionSeconds();
     if (!Number.isFinite(remaining) || remaining < durationSeconds + 2)
       throw httpError(409, "Not enough time remains in this song for the announcement");
@@ -689,7 +723,7 @@ export function createPlayerService({
     try {
       // Insert the mixer as a labelled audio filter rather than via lavfi-complex: clearing lavfi-complex
       // deselects the song's audio track (mpv then sits at audio EOF in silence), and setting it seeks.
-      await sendCommand(["af", "pre", buildScheduledAnnouncementFilter(path)]);
+      await sendCommand(["af", "pre", buildScheduledAnnouncementFilter(path, speed)]);
       emitState();
       while (overlay === current && !current.cancelled && mpvProcess === targetProcess && mpvSocket &&
              currentQueueItem === targetItem && state !== "idle" && !isStopping) {
@@ -734,6 +768,8 @@ export function createPlayerService({
       return advancementPromise;
     }
     if (!isStartupReady || isStopping || isQueueStopped || mpvProcess) return;
+    clearTimeout(repeatRetryTimer);
+    repeatRetryTimer = null;
     isAdvancing = true;
     advancementPromise = (async () => {
       try {
@@ -768,9 +804,13 @@ export function createPlayerService({
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       include: { song: true }
     });
+    const blocked = await getRepeatBlockedSongIds(prisma, queuedItems.map((item) => item.songId));
     const nextItem =
-      orderQueuedItems(queuedItems, { previousArtist: currentQueueItem?.song?.artist || lastPlayedArtist })[0]
-      ?? await runtime.partyDj?.chooseNext(lastPlayedSong)
+      orderQueuedItems(queuedItems.filter((item) => !blocked.has(item.songId)), {
+        previousArtist: currentQueueItem?.song?.artist || lastPlayedArtist,
+        previousRequesterKey: currentQueueItem?.requesterKey ?? lastRequesterKey
+      })[0]
+      ?? await runtime.partyDj?.chooseNext(lastPlayedSong, { previousRequesterKey: lastRequesterKey })
       ?? null;
 
     if (!nextItem) {
@@ -783,13 +823,26 @@ export function createPlayerService({
       elapsedBeforePauseSec = 0;
       emitState();
       io.emit("player:now-playing", null);
+      if (queuedItems.length || runtime.partyDj?.isEnabled?.()) {
+        repeatRetryTimer = setTimeout(() => {
+          repeatRetryTimer = null;
+          ensurePlaying().catch((error) => io.emit("player:error", { message: `Could not resume queue: ${error.message}` }));
+        }, 10000);
+        repeatRetryTimer.unref?.();
+      }
       return;
     }
     if (isStopping || isQueueStopped) return;
 
-    const claimed = await prisma.queueItem.updateMany({
-      where: { id: nextItem.id, status: "queued" },
-      data: { status: "playing", playNext: false }
+    const claimed = await prisma.$transaction(async (tx) => {
+      const blockedNow = await getRepeatBlockedSongIds(tx, [nextItem.songId]);
+      if (blockedNow.has(nextItem.songId)) return { count: 0 };
+      const result = await tx.queueItem.updateMany({
+        where: { id: nextItem.id, status: "queued" },
+        data: { status: "playing", playNext: false }
+      });
+      if (result.count) await recordSongStart(tx, nextItem.songId);
+      return result;
     });
     if (!claimed.count) {
       advancementRequested = true;
@@ -891,7 +944,10 @@ export function createPlayerService({
         invalidateTransitionPreparation();
         const transition = activeTransition;
         activeTransition = null;
-        if (transition) await removeTransitionFiles(transition);
+        if (transition) {
+          await recordSongStart(prisma, transition.outgoing.songId);
+          await removeTransitionFiles(transition);
+        }
         const finishedAnnouncement = announcement;
         announcement = null;
         overlay = null;
@@ -911,17 +967,20 @@ export function createPlayerService({
             io.emit("player:error", { message: `mpv exited with code ${code ?? "unknown"}` });
           }
           const finalStatus = exitStatusOverride || "played";
-          const shouldLoopCurrentItem = finalStatus === "played" && isLoopQueueEnabled;
+          const shouldLoopCurrentItem = finalStatus === "played" && isLoopQueueEnabled && currentQueueItem.loopEligible;
           try {
-            await prisma.queueItem.update({
-              where: { id: activeItemId },
-              data: shouldLoopCurrentItem
-                ? {
-                    status: "queued",
-                    playNext: false,
-                    createdAt: new Date()
-                  }
-                : { status: finalStatus }
+            await prisma.$transaction(async (tx) => {
+              await tx.queueItem.update({
+                where: { id: activeItemId },
+                data: shouldLoopCurrentItem
+                  ? {
+                      status: "queued",
+                      playNext: false,
+                      createdAt: new Date()
+                    }
+                  : { status: finalStatus }
+              });
+              await recordSongStart(tx, currentQueueItem.songId);
             });
           } catch (error) {
             if (error?.code !== "P2025") {
@@ -930,6 +989,7 @@ export function createPlayerService({
           }
           lastPlayedArtist = currentQueueItem.song?.artist || "";
           lastPlayedSong = currentQueueItem.song;
+          lastRequesterKey = currentQueueItem.requesterKey;
           currentQueueItem = null;
           activeItemId = null;
         }
@@ -1069,7 +1129,7 @@ export function createPlayerService({
       if (activeTransition) {
         activeTransition.incomingOffset = targetPosition;
         activeTransition.plan = { ...activeTransition.plan, speed: 1 };
-        await sendCommand(["loadfile", currentQueueItem.song.path, "replace", { start: String(targetPosition) }]);
+        await loadFileWithOptions(currentQueueItem.song.path, "replace", { start: String(targetPosition) });
         positionRate = 1;
       } else {
         if (positionRate !== 1) {
@@ -1134,6 +1194,7 @@ export function createPlayerService({
   async function stop() {
     if (isStopping) return;
     isQueueStopped = true;
+    clearTimeout(repeatRetryTimer);
     cancelScheduledAnnouncement();
     await transitionCommitPromise.catch(() => {});
     invalidateTransitionPreparation();
@@ -1171,6 +1232,7 @@ export function createPlayerService({
   async function shutdown() {
     isStopping = true;
     isQueueStopped = true;
+    clearTimeout(repeatRetryTimer);
     await transitionCommitPromise.catch(() => {});
     clearInterval(transitionTimer);
     invalidateTransitionPreparation();
@@ -1263,6 +1325,7 @@ export function createPlayerService({
 
   return {
     ensurePlaying,
+    getLastRequesterKey: () => lastRequesterKey,
     skip,
     pause,
     resume,

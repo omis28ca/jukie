@@ -125,5 +125,7 @@ export const SETTING_KEYS = {
   audioOutputDeviceId: "player.audioOutputDeviceId",
   activeMoodId: "player.activeMoodId",
   volume: "player.volume",
+  requesterQueueLimit: "queue.requesterLimit",
+  songRepeatMinutes: "queue.songRepeatMinutes",
   storageRoot: "storage.root"
 };

@@ -1,0 +1,1 @@
+ALTER TABLE "QueueItem" ADD COLUMN "loopEligible" BOOLEAN NOT NULL DEFAULT false;
