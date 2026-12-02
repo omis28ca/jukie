@@ -68,6 +68,19 @@ after(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
+test("manual analysis does not enable Party DJ or start playback", async () => {
+  assert.equal((await app.inject({ method: "POST", url: "/api/admin/party-dj/scan" })).statusCode, 401);
+  const response = await app.inject({ method: "POST", url: "/api/admin/party-dj/scan", headers });
+  assert.equal(response.statusCode, 200);
+  await dj.runScan();
+  const status = await dj.status();
+  assert.equal(status.enabled, false);
+  assert.equal(status.analyzed, 2);
+  assert.equal(status.failed, 1);
+  assert.equal(starts, 0);
+  await prisma.appSetting.deleteMany({ where: { key: { startsWith: "partyDj.analysis." } } });
+});
+
 test("admin-only mode analyzes tracks and reports failures", async () => {
   assert.equal((await app.inject({ method: "GET", url: "/api/admin/party-dj" })).statusCode, 401);
   assert.equal((await app.inject({ method: "POST", url: "/api/admin/party-dj", payload: { enabled: true } })).statusCode, 401);

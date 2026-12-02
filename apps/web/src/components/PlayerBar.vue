@@ -60,6 +60,7 @@ const volumeIcon = computed(() => {
         <span class="pb-artist truncate muted">
           {{ player.nowPlaying?.artist || (player.nowPlaying ? 'Unknown artist' : player.queueStopped ? 'Queue stopped' : 'Queue idle') }}
         </span>
+        <span v-if="player.scheduledAnnouncement" class="muted" role="status">Announcement playing</span>
       </div>
     </div>
 
@@ -117,7 +118,7 @@ const volumeIcon = computed(() => {
           :max="duration || 1"
           step="1"
           :value="position"
-          :disabled="!hasTrack || duration <= 0"
+          :disabled="!hasTrack || duration <= 0 || player.scheduledAnnouncement"
           aria-label="Seek position"
           :aria-valuetext="`${formatTime(position)} of ${formatTime(duration)}`"
           @mousedown="startScrub"

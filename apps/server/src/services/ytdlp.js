@@ -391,7 +391,11 @@ function scheduleJob(job, run) {
 
   job.run = run;
   jobs.unshift(job);
-  while (jobs.length > MAX_JOBS) jobs.pop();
+  while (jobs.length > MAX_JOBS) {
+    const finishedIndex = jobs.findLastIndex((entry) => !["queued", "downloading"].includes(entry.status));
+    if (finishedIndex < 0) break;
+    jobs.splice(finishedIndex, 1);
+  }
   pendingJobs.push(job);
   if (activeJob) {
     job.status = "queued";
@@ -760,22 +764,31 @@ async function storeYoutubeSong(job, stagingDir) {
  * Adds one YouTube video to the library and queues it for everyone who asked. A video that is
  * already being downloaded just gains another requester instead of downloading twice.
  */
-export async function addYoutubeSong({ videoId, title, channel, viewer, playNext = false }) {
+export async function addYoutubeSong({ videoId, title, channel, viewer, playNext = false, importOnly = false }) {
   if (typeof playNext !== "boolean") throw httpError(400, "playNext must be a boolean");
-  const request = { viewer, playNext };
+  if (typeof importOnly !== "boolean") throw httpError(400, "importOnly must be a boolean");
+  const request = importOnly ? null : { viewer, playNext };
 
-  const inFlight = jobs.find(
+  const findInFlight = () => jobs.find(
     (job) => job.kind === "song" && job.videoId === videoId && (job.status === "queued" || job.status === "downloading")
   );
+  const joinJob = (job) => {
+    if (request) job.requests.push(request);
+    if (importOnly) job.importRequested = true;
+    publish(job);
+    return serializeJob(job);
+  };
+  const inFlight = findInFlight();
   if (inFlight) {
-    inFlight.requests.push(request);
-    return serializeJob(inFlight);
+    return joinJob(inFlight);
   }
 
   const status = await getYoutubeDownloaderStatus();
   if (!status.available) {
     throw httpError(503, `yt-dlp is not available on the server (${status.error || "unknown error"})`);
   }
+  const startedMeanwhile = findInFlight();
+  if (startedMeanwhile) return joinJob(startedMeanwhile);
 
   const job = {
     id: randomUUID(),
@@ -797,7 +810,8 @@ export async function addYoutubeSong({ videoId, title, channel, viewer, playNext
     progressPercent: 0,
     message: "Starting yt-dlp…",
     error: null,
-    requests: [request],
+    requests: request ? [request] : [],
+    importRequested: importOnly,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
@@ -813,7 +827,9 @@ export async function addYoutubeSong({ videoId, title, channel, viewer, playNext
       job.fileCount = 1;
       job.progressPercent = 100;
       job.status = "completed";
-      job.message = `Added “${song.title}” to the library and the queue`;
+      job.message = job.requests.length
+        ? `Added “${song.title}” to the library; playback requests are being queued`
+        : `Added “${song.title}” to the library`;
 
       for (const entry of job.requests) {
         try {

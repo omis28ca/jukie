@@ -222,16 +222,24 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
     return { enabled, scanning: Boolean(scanPromise), total: songs.length, analyzed, failed, lastError };
   }
 
-  async function setEnabled(value) {
-    if (value) {
-      // Check the interpreter and dependency before persisting an enabled state.
-      try {
-        if (checkAnalyzer) await checkAnalyzer();
-        else await execFileAsync(python, ["-c", "import essentia"], { timeout: 15000, windowsHide: true });
-      } catch (error) {
-        throw Object.assign(new Error(`Party DJ analyzer unavailable: ${error.stderr?.trim() || error.message}`), { statusCode: 503 });
-      }
+  async function verifyAnalyzer() {
+    try {
+      if (checkAnalyzer) await checkAnalyzer();
+      else await execFileAsync(python, ["-c", "import essentia"], { timeout: 15000, windowsHide: true });
+    } catch (error) {
+      throw Object.assign(new Error(`Party DJ analyzer unavailable: ${error.stderr?.trim() || error.message}`), { statusCode: 503 });
     }
+  }
+
+  async function scanLibrary() {
+    await verifyAnalyzer();
+    lastError = null;
+    void runScan();
+    return status();
+  }
+
+  async function setEnabled(value) {
+    if (value) await verifyAnalyzer();
     await prisma.appSetting.upsert({
       where: { key: ENABLED },
       create: { key: ENABLED, value: String(value) },
@@ -332,5 +340,5 @@ export function createPartyDj({ prisma, player, logger = console, python = confi
     await scanPromise;
   }
 
-  return { start, shutdown, status, setEnabled, runScan, retryFailed, chooseNext, getAnalysis, getCorrection, setCorrection, isEnabled: () => enabled };
+  return { start, shutdown, status, setEnabled, runScan, scanLibrary, retryFailed, chooseNext, getAnalysis, getCorrection, setCorrection, isEnabled: () => enabled };
 }

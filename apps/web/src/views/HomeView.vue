@@ -145,10 +145,12 @@ async function shuffleQueue() {
         <div class="hero-body">
           <p class="hero-kicker">
             <span class="badge badge-accent">{{
-              player.state === 'playing' ? 'Now playing' : player.state === 'paused' ? 'Paused' : 'Idle'
+              player.announcement === 'playing' ? 'DJ shout-out' : player.state === 'playing' ? 'Now playing' : player.state === 'paused' ? 'Paused' : 'Idle'
             }}</span>
             <span v-if="player.queueStopped" class="badge">Queue stopped</span>
             <span v-if="player.loopQueue" class="badge">Loop on</span>
+            <span v-if="player.announcement === 'playing'" class="badge">DJ shout-out playing</span>
+            <span v-else-if="player.announcement === 'queued'" class="badge">DJ shout-out queued</span>
           </p>
 
           <h2 class="hero-title">{{ player.nowPlaying?.title || 'Nothing is playing' }}</h2>
@@ -171,7 +173,7 @@ async function shuffleQueue() {
               :max="duration || 1"
               step="1"
               :value="position"
-              :disabled="!player.nowPlaying || duration <= 0"
+              :disabled="!player.nowPlaying || duration <= 0 || player.announcement === 'playing'"
               aria-label="Seek position"
               :aria-valuetext="`${formatTime(position)} of ${formatTime(duration)}`"
               @mousedown="startScrub"
@@ -191,7 +193,7 @@ async function shuffleQueue() {
             <button class="btn btn-primary" type="button" @click="player.toggle()">
               {{ player.state === 'playing' ? 'Pause' : 'Play' }}
             </button>
-            <button class="btn" type="button" aria-label="Skip the current track" @click="player.skip()">
+            <button class="btn" type="button" :aria-label="player.announcement === 'playing' ? 'Skip the shout-out' : 'Skip the current track'" @click="player.skip()">
               Skip
             </button>
             <button

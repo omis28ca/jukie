@@ -21,6 +21,9 @@ before(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "irdj-auth-"));
   process.env.DATABASE_URL = `file:${join(tempDir, "test.db").replaceAll("\\", "/")}`;
   process.env.ADMIN_PIN = admin["x-admin-pin"];
+  process.env.DJ_VOICE_API_KEY = "test-key";
+  process.env.DJ_VOICE_ID = "test-voice";
+  process.env.PLAYER_STATE_FILE = join(tempDir, "player-state.json");
   const prismaCli = join(process.cwd(), "node_modules", "prisma", "build", "index.js");
   execFileSync(process.execPath, [prismaCli, "db", "push", "--skip-generate"], {
     cwd: process.cwd(),
@@ -34,6 +37,8 @@ before(async () => {
   ({ selectMood } = await import("../src/services/moods.js"));
   const { queueRoutes } = await import("../src/routes/queue.js");
   const { moodRoutes } = await import("../src/routes/moods.js");
+  const { adminRoutes } = await import("../src/routes/admin.js");
+  const { externalRoutes } = await import("../src/routes/external.js");
   setRuntime({
     realtime: { broadcastQueue: async () => {}, broadcastMoods: async () => {} },
     player: { start: async () => {}, ensurePlaying: async () => {} }
@@ -41,6 +46,8 @@ before(async () => {
   app = Fastify();
   await app.register(queueRoutes);
   await app.register(moodRoutes);
+  await app.register(adminRoutes);
+  await app.register(externalRoutes);
   await app.ready();
 
   song = await prisma.song.create({ data: { title: "Test", filename: "test.mp3", path: "test.mp3" } });
@@ -53,6 +60,225 @@ after(async () => {
   await app?.close();
   await prisma?.$disconnect();
   if (tempDir) await rm(tempDir, { recursive: true, force: true });
+});
+
+test("DJ voice generation is admin-only and validates input", async () => {
+  const { setRuntime } = await import("../src/runtime.js");
+  let queued = 0;
+  setRuntime({ player: {
+    getState: () => ({ state: "playing", nowPlaying: { id: "song" }, announcement: null, transition: null }),
+    queueAnnouncement: async (_path, directory) => {
+      queued += 1;
+      await rm(directory, { recursive: true, force: true });
+    }
+  } });
+  const previousFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    return new Response(Buffer.from("audio"), { headers: { "content-type": "audio/mpeg" } });
+  };
+  try {
+    for (const method of ["GET", "POST"]) {
+      const response = await app.inject({ method, url: "/api/admin/dj-voice", headers: guest,
+        ...(method === "POST" ? { payload: { text: "hello" } } : {}) });
+      assert.equal(response.statusCode, 401);
+    }
+    assert.equal(requests, 0);
+    assert.equal((await app.inject({ method: "POST", url: "/api/admin/dj-voice", headers: admin,
+      payload: { text: " " } })).statusCode, 400);
+    const response = await app.inject({ method: "POST", url: "/api/admin/dj-voice", headers: admin,
+      payload: { text: "Hello party!" } });
+    assert.equal(response.statusCode, 202);
+    assert.equal(queued, 1);
+    assert.equal(requests, 1);
+    assert.deepEqual(response.json().history.map((entry) => entry.text), ["Hello party!"]);
+    const voiceStatus = (await app.inject({ method: "GET", url: "/api/admin/dj-voice", headers: admin })).json();
+    assert.equal(voiceStatus.clips.length, 1);
+    const clipId = voiceStatus.clips[0].id;
+    for (const url of [`/api/admin/dj-voice/clips/${clipId}/queue`, `/api/admin/dj-voice/clips/${clipId}/station`, "/api/admin/dj-voice/schedule"]) {
+      assert.equal((await app.inject({ method: "POST", url, headers: guest, payload: { enabled: true, intervalMinutes: 15 } })).statusCode, 401);
+    }
+    assert.equal((await app.inject({ method: "POST", url: `/api/admin/dj-voice/clips/${clipId}/queue`, headers: admin })).statusCode, 202);
+    assert.equal(requests, 1, "replaying a saved clip must not call ElevenLabs");
+    const station = await app.inject({ method: "POST", url: `/api/admin/dj-voice/clips/${clipId}/station`, headers: admin, payload: { enabled: true } });
+    assert.equal(station.json().clips[0].stationId, true);
+    assert.equal((await app.inject({ method: "POST", url: "/api/admin/dj-voice/schedule", headers: admin,
+      payload: { enabled: true, intervalMinutes: 0 } })).statusCode, 400);
+    const schedule = await app.inject({ method: "POST", url: "/api/admin/dj-voice/schedule", headers: admin,
+      payload: { enabled: true, intervalMinutes: 15 } });
+    assert.equal(schedule.json().intervalMinutes, 15);
+    await prisma.appSetting.update({ where: { key: "djVoice.stationSchedule" },
+      data: { value: JSON.stringify({ enabled: true, intervalMinutes: 15, lastQueuedAt: new Date(Date.now() - 16 * 60000).toISOString() }) } });
+    const deadline = Date.now() + 7000;
+    while (queued < 3 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(queued, 3, "due station ID should be queued");
+    assert.equal(requests, 1, "station ID must not call ElevenLabs");
+    let disabled;
+    do {
+      disabled = await app.inject({ method: "POST", url: "/api/admin/dj-voice/schedule", headers: admin,
+        payload: { enabled: false, intervalMinutes: 15 } });
+      if (disabled.statusCode === 409) await new Promise((resolve) => setTimeout(resolve, 50));
+    } while (disabled.statusCode === 409 && Date.now() < deadline);
+    assert.equal(disabled.statusCode, 200);
+    for (let i = 1; i <= 11; i += 1) {
+      const next = await app.inject({ method: "POST", url: "/api/admin/dj-voice", headers: admin,
+        payload: { text: `  Shout-out ${i}  ` } });
+      assert.equal(next.statusCode, 202);
+    }
+    const history = (await app.inject({ method: "GET", url: "/api/admin/dj-voice", headers: admin })).json().history;
+    assert.equal(history.length, 10);
+    assert.deepEqual(history.map((entry) => entry.text),
+      Array.from({ length: 10 }, (_, index) => `Shout-out ${11 - index}`));
+    assert.ok(history.every((entry) => Number.isFinite(Date.parse(entry.queuedAt))));
+    const saved = await prisma.appSetting.findUnique({ where: { key: "djVoice.shoutoutHistory" } });
+    assert.deepEqual(JSON.parse(saved.value), history);
+    globalThis.fetch = async () => new Response("error", { status: 500 });
+    assert.equal((await app.inject({ method: "POST", url: "/api/admin/dj-voice", headers: admin,
+      payload: { text: "Not queued" } })).statusCode, 502);
+    assert.deepEqual((await app.inject({ method: "GET", url: "/api/admin/dj-voice", headers: admin })).json().history, history);
+    globalThis.fetch = async () => new Response(Buffer.from("audio"), { headers: { "content-type": "audio/mpeg" } });
+    const transaction = prisma.$transaction;
+    let transactionCalls = 0;
+    prisma.$transaction = async (...args) => {
+      transactionCalls += 1;
+      if (transactionCalls === 2) throw new Error("database unavailable");
+      return transaction.apply(prisma, args);
+    };
+    try {
+      const partial = await app.inject({ method: "POST", url: "/api/admin/dj-voice", headers: admin,
+        payload: { text: "Queued but not saved" } });
+      assert.equal(partial.statusCode, 202);
+      assert.deepEqual(partial.json(), { queued: true, history: null });
+    } finally {
+      prisma.$transaction = transaction;
+    }
+  } finally {
+    globalThis.fetch = previousFetch;
+    setRuntime({ player: { start: async () => {}, ensurePlaying: async () => {} } });
+  }
+});
+
+test("mood generation preview requires admin", async () => {
+  for (const url of ["/api/moods/generate-preview", "/api/moods/seed-recordings", "/api/moods/similar-recordings"]) {
+    const response = await app.inject({ method: "POST", url, headers: guest,
+      payload: { seedId: song.id, durationMinutes: 60 } });
+    assert.equal(response.statusCode, 401);
+  }
+});
+
+test("scheduled announcement endpoints require admin", async () => {
+  for (const [method, url] of [["GET", "/api/admin/announcements"], ["POST", "/api/admin/announcements"],
+    ["POST", "/api/admin/announcements/123/enabled"], ["DELETE", "/api/admin/announcements/123"]]) {
+    const response = await app.inject({ method, url, headers: guest, ...(method === "POST" ? { payload: {} } : {}) });
+    assert.equal(response.statusCode, 401);
+  }
+  const status = await app.inject({ method: "GET", url: "/api/admin/announcements", headers: admin });
+  assert.equal(status.statusCode, 200);
+  assert.equal(status.json().configured, false);
+  assert.equal((await app.inject({ method: "POST", url: "/api/admin/announcements", headers: admin,
+    payload: { text: "test", intervalMinutes: 0, repeatCount: null } })).statusCode, 400);
+});
+
+test("invalid saved announcement records are rejected", async () => {
+  const { listAnnouncements } = await import("../src/services/scheduled-announcements.js");
+  const valid = { id: "b9d1c26c-f489-4a2d-b3c8-33209822b88e", text: "Test", durationSeconds: 2,
+    intervalMinutes: 1, repeatCount: null, playedCount: 0, enabled: true,
+    nextAt: new Date().toISOString(), lastError: null };
+  const read = (items) => listAnnouncements({ appSetting: { findUnique: async () => ({ value: JSON.stringify(items) }) } });
+  assert.deepEqual(await read([valid]), [valid]);
+  for (const bad of [
+    { ...valid, id: "../outside" }, { ...valid, durationSeconds: 121 },
+    { ...valid, nextAt: "not a date" }, { ...valid, intervalMinutes: 0 },
+    { ...valid, repeatCount: 1, playedCount: 1 }, { ...valid, lastError: {} }
+  ]) await assert.rejects(read([bad]), /Invalid announcement schedule/);
+  await assert.rejects(read([valid, valid]), /Invalid announcement schedule/);
+});
+
+test("unsupported storage paths are rejected before voice synthesis", async () => {
+  const { createAnnouncement } = await import("../src/services/scheduled-announcements.js");
+  let requests = 0;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => { requests += 1; throw new Error("unexpected synthesis"); };
+  try {
+    await assert.rejects(createAnnouncement({ prisma, directory: "C:\\unsupported", text: "Test",
+      intervalMinutes: 1, repeatCount: null, apiKey: "test", voiceId: "test" }), { statusCode: 503 });
+    assert.equal(requests, 0);
+  } finally { globalThis.fetch = previousFetch; }
+});
+
+test("scheduler waits for playing music and stops after the requested play count", { timeout: 25000 }, async () => {
+  const { setRuntime } = await import("../src/runtime.js");
+  const id = "b9d1c26c-f489-4a2d-b3c8-33209822b88e";
+  const items = [{ id, text: "Test", durationSeconds: 2, intervalMinutes: 1, repeatCount: 1, playedCount: 0,
+    enabled: true, nextAt: new Date(Date.now() - 60000).toISOString(), lastError: null }];
+  await prisma.appSetting.upsert({ where: { key: "announcements.schedules" },
+    create: { key: "announcements.schedules", value: JSON.stringify(items) }, update: { value: JSON.stringify(items) } });
+  let state = "paused";
+  let plays = 0;
+  setRuntime({ player: {
+    getState: () => ({ state, nowPlaying: { id: song.id }, transition: null, announcement: null }),
+    playScheduledAnnouncement: async () => { plays += 1; }
+  } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    assert.equal(plays, 0);
+    state = "playing";
+    const deadline = Date.now() + 8000;
+    let result;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const row = await prisma.appSetting.findUnique({ where: { key: "announcements.schedules" } });
+      result = JSON.parse(row.value)[0];
+      if (!result.enabled) break;
+    }
+    assert.equal(plays, 1);
+    assert.equal(result.playedCount, 1);
+    assert.equal(result.enabled, false);
+  } finally {
+    await prisma.appSetting.deleteMany({ where: { key: "announcements.schedules" } });
+    setRuntime({ player: { start: async () => {}, ensurePlaying: async () => {} } });
+  }
+});
+
+test("reviewed YouTube imports require admin and explicit permission, without queueing existing songs", async () => {
+  const videoId = "abcdefghijk";
+  await prisma.song.update({ where: { id: song.id }, data: { sourceProvider: "youtube", sourceId: videoId } });
+  const url = "/api/external/youtube/import";
+  assert.equal((await app.inject({ method: "POST", url, headers: guest,
+    payload: { videoId, authorized: true } })).statusCode, 401);
+  assert.equal((await app.inject({ method: "POST", url, headers: admin,
+    payload: { videoId } })).statusCode, 400);
+  assert.equal((await app.inject({ method: "POST", url, headers: admin,
+    payload: { videoId: "bad", authorized: true } })).statusCode, 400);
+  const beforeQueue = await prisma.queueItem.count();
+  const response = await app.inject({ method: "POST", url, headers: admin,
+    payload: { videoId, authorized: true } });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().song.id, song.id);
+  assert.equal(await prisma.queueItem.count(), beforeQueue);
+});
+
+test("admin preview and save do not change playback queue", async () => {
+  const { setRuntime } = await import("../src/runtime.js");
+  const previousFetch = globalThis.fetch;
+  await prisma.song.update({ where: { id: song.id }, data: { duration: 180 } });
+  setRuntime({ partyDj: { getAnalysis: async () => ({ bpm: 100, danceability: 1 }) } });
+  globalThis.fetch = async () => Response.json({ payload: { recordings: [] } });
+  try {
+    const beforeQueue = await prisma.queueItem.count();
+    const preview = await app.inject({ method: "POST", url: "/api/moods/generate-preview", headers: admin,
+      payload: { seedId: song.id, durationMinutes: 10 } });
+    assert.equal(preview.statusCode, 200);
+    assert.deepEqual(preview.json().songs.map((entry) => entry.id), [song.id]);
+    const saved = await app.inject({ method: "POST", url: "/api/moods", headers: admin,
+      payload: { name: "Generated", songIds: preview.json().songs.map((entry) => entry.id) } });
+    assert.equal(saved.statusCode, 201);
+    assert.equal(await prisma.queueItem.count(), beforeQueue);
+  } finally {
+    globalThis.fetch = previousFetch;
+    setRuntime({ partyDj: null });
+  }
 });
 
 test("queue clearing requires admin on both routes and preserves individual guest removal", async () => {

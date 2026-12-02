@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { config } from "../config.js";
 import { prisma } from "../db.js";
@@ -6,6 +6,9 @@ import { httpError, requireObjectBody } from "../lib/http.js";
 import { requireAdmin } from "../lib/identity.js";
 import { runtime } from "../runtime.js";
 import { listAudioOutputDevices } from "../services/audio-devices.js";
+import { getSavedClips, getShoutoutHistory, getStationSchedule, markStationQueued, recordShoutout, saveClip, setStationClip, setStationSchedule, synthesizeShoutout } from "../services/dj-voice.js";
+import { ANNOUNCEMENT_DIRECTORY, VOICE_CLIPS_DIRECTORY, SCHEDULED_VOICE_DIRECTORY } from "../services/player.js";
+import { createAnnouncement, deleteAnnouncement, listAnnouncements, updateAnnouncement } from "../services/scheduled-announcements.js";
 import { getAudioOutputSetting, setAudioOutputSetting } from "../services/settings.js";
 import { describeStorage, setStorageRoot } from "../services/storage.js";
 import { connectWifi, forgetWifi, getWifiStatus, listSavedWifi, scanWifi } from "../services/wifi.js";
@@ -30,6 +33,211 @@ async function directoryReport(directory) {
 }
 
 export async function adminRoutes(fastify) {
+  let shoutoutBusy = false;
+  let schedulerBusy = false;
+  let schedulerPromise = Promise.resolve();
+  let retryAfter = 0;
+  let lastStationId = null;
+  let stationTimer;
+  let scheduledTimer;
+  let scheduledBusy = false;
+  let scheduledChecking = false;
+  let scheduledEditing = false;
+  let closing = false;
+  let stationWaiting = false;
+  let scheduledPromise = Promise.resolve();
+  async function editScheduled(callback) {
+    if (scheduledBusy || scheduledChecking || scheduledEditing)
+      throw httpError(409, "An announcement is being processed; try again");
+    scheduledEditing = true;
+    try { return await callback(); }
+    finally { scheduledEditing = false; }
+  }
+  async function queueSavedClip(clip) {
+    let directory;
+    try {
+      await mkdir(ANNOUNCEMENT_DIRECTORY);
+      directory = ANNOUNCEMENT_DIRECTORY;
+      const path = join(directory, "shoutout.mp3");
+      await copyFile(join(VOICE_CLIPS_DIRECTORY, `${clip.id}.mp3`), path);
+      await runtime.player.queueAnnouncement(path, directory);
+      directory = null;
+    } finally {
+      if (directory) await rm(directory, { recursive: true, force: true });
+    }
+  }
+  fastify.addHook("onReady", async () => {
+    scheduledTimer = setInterval(() => {
+      if (closing || scheduledChecking || scheduledBusy || scheduledEditing || shoutoutBusy || schedulerBusy) return;
+      scheduledChecking = true;
+      scheduledPromise = (async () => {
+        try {
+          const state = runtime.player.getState();
+          if (state.state !== "playing" || !state.nowPlaying || state.transition || state.announcement || state.scheduledAnnouncement) return;
+          const item = (await listAnnouncements(prisma)).find((entry) => entry.enabled && Date.parse(entry.nextAt) <= Date.now());
+          if (!item) return;
+          if (closing || shoutoutBusy || schedulerBusy || scheduledBusy) return;
+          scheduledBusy = true;
+          try {
+            await runtime.player.playScheduledAnnouncement(join(SCHEDULED_VOICE_DIRECTORY, `${item.id}.mp3`), item.durationSeconds);
+            await updateAnnouncement(prisma, item.id, (current) => {
+              current.playedCount += 1;
+              current.enabled = current.repeatCount === null || current.playedCount < current.repeatCount;
+              current.nextAt = new Date(Date.now() + current.intervalMinutes * 60000).toISOString();
+              current.lastError = null;
+            });
+          } catch (error) {
+            if (error.statusCode !== 409) fastify.log.error(error, "Scheduled announcement failed");
+            await updateAnnouncement(prisma, item.id, (current) => {
+              current.lastError = error.statusCode === 409 ? null : error.message;
+              current.nextAt = new Date(Date.now() + (error.statusCode === 409 ? 5000 : 60000)).toISOString();
+            });
+          }
+        } catch (error) {
+          fastify.log.error(error, "Announcement scheduler failed");
+        } finally {
+          scheduledBusy = false;
+          scheduledChecking = false;
+        }
+      })();
+    }, 5000);
+    scheduledTimer.unref?.();
+    stationTimer = setInterval(() => {
+      if (stationWaiting || shoutoutBusy || schedulerBusy || scheduledBusy || Date.now() < retryAfter) return;
+      stationWaiting = true;
+      schedulerPromise = (async () => {
+       try {
+        if (scheduledChecking) await scheduledPromise;
+        if (closing || shoutoutBusy || schedulerBusy || scheduledBusy || Date.now() < retryAfter) return;
+        schedulerBusy = true;
+        const state = runtime.player.getState();
+        if (state.state !== "playing" || !state.nowPlaying || state.transition || state.announcement) return;
+        const settings = await getStationSchedule(prisma);
+        if (!settings.enabled || Date.now() - Date.parse(settings.lastQueuedAt) < settings.intervalMinutes * 60000) return;
+        const clips = (await getSavedClips(prisma)).filter((clip) => clip.stationId);
+        if (!clips.length) return;
+        const index = clips.findIndex((clip) => clip.id === lastStationId);
+        const clip = clips[(index + 1) % clips.length];
+        await queueSavedClip(clip);
+        lastStationId = clip.id;
+        await markStationQueued(prisma);
+      } catch (error) {
+        retryAfter = Date.now() + 60000;
+        fastify.log.error(error, "Unable to queue scheduled station ID");
+      } finally {
+        schedulerBusy = false;
+        stationWaiting = false;
+      }
+      })();
+    }, 5000);
+    stationTimer.unref?.();
+  });
+  fastify.addHook("onClose", async () => {
+    closing = true;
+    clearInterval(stationTimer);
+    clearInterval(scheduledTimer);
+    runtime.player?.cancelScheduledAnnouncement?.();
+    await schedulerPromise;
+    await scheduledPromise;
+  });
+  fastify.get("/api/admin/announcements", { preHandler: requireAdmin }, async () => ({
+    configured: Boolean(config.djVoiceApiKey && config.announcementVoiceId),
+    announcements: await listAnnouncements(prisma)
+  }));
+  fastify.post("/api/admin/announcements", { preHandler: requireAdmin }, async (request, reply) => {
+    const body = requireObjectBody(request.body);
+    const item = await editScheduled(() => createAnnouncement({
+      prisma, directory: SCHEDULED_VOICE_DIRECTORY, text: body.text, intervalMinutes: body.intervalMinutes,
+      repeatCount: body.repeatCount, apiKey: config.djVoiceApiKey, voiceId: config.announcementVoiceId
+    }));
+    return reply.code(201).send({ announcement: item });
+  });
+  fastify.post("/api/admin/announcements/:id/enabled", { preHandler: requireAdmin }, async (request) => {
+    const body = requireObjectBody(request.body);
+    if (typeof body.enabled !== "boolean") throw httpError(400, "enabled must be a boolean");
+    return { announcement: await editScheduled(() => updateAnnouncement(prisma, request.params.id, (item) => {
+      if (body.enabled && item.repeatCount !== null && item.playedCount >= item.repeatCount)
+        throw httpError(409, "This announcement has completed its repeat count");
+      item.enabled = body.enabled;
+      if (body.enabled) item.nextAt = new Date(Date.now() + item.intervalMinutes * 60000).toISOString();
+    })) };
+  });
+  fastify.delete("/api/admin/announcements/:id", { preHandler: requireAdmin }, async (request) => {
+    await editScheduled(() => deleteAnnouncement(prisma, SCHEDULED_VOICE_DIRECTORY, request.params.id));
+    return { ok: true };
+  });
+  fastify.get("/api/admin/dj-voice", { preHandler: requireAdmin }, async () => ({
+    configured: Boolean(config.djVoiceApiKey && config.djVoiceId),
+    history: await getShoutoutHistory(prisma),
+    clips: await getSavedClips(prisma),
+    schedule: await getStationSchedule(prisma)
+  }));
+  fastify.post("/api/admin/dj-voice/schedule", { preHandler: requireAdmin }, async (request) => {
+    if (schedulerBusy || shoutoutBusy) throw httpError(409, "A shout-out is being prepared; try again");
+    shoutoutBusy = true;
+    try { return await setStationSchedule(prisma, requireObjectBody(request.body)); }
+    finally { shoutoutBusy = false; }
+  });
+  fastify.post("/api/admin/dj-voice/clips/:id/station", { preHandler: requireAdmin }, async (request) => {
+    if (schedulerBusy || shoutoutBusy) throw httpError(409, "A shout-out is being prepared; try again");
+    shoutoutBusy = true;
+    try { return { clips: await setStationClip(prisma, request.params.id, requireObjectBody(request.body).enabled) }; }
+    finally { shoutoutBusy = false; }
+  });
+  fastify.post("/api/admin/dj-voice/clips/:id/queue", { preHandler: requireAdmin }, async (request, reply) => {
+    if (shoutoutBusy || schedulerBusy || scheduledBusy) throw httpError(409, "A shout-out or announcement is being prepared");
+    shoutoutBusy = true;
+    try {
+      const clip = (await getSavedClips(prisma)).find((item) => item.id === request.params.id);
+      if (!clip) throw httpError(404, "Saved shout-out not found");
+      await queueSavedClip(clip);
+      try {
+        return reply.code(202).send({ queued: true, history: await recordShoutout(prisma, clip.text, clip.id) });
+      } catch (error) {
+        request.log.error(error, "Shout-out queued but history could not be saved");
+        return reply.code(202).send({ queued: true, history: null });
+      }
+    } finally {
+      shoutoutBusy = false;
+    }
+  });
+  fastify.post("/api/admin/dj-voice", { preHandler: requireAdmin }, async (request, reply) => {
+    const body = requireObjectBody(request.body);
+    if (shoutoutBusy || schedulerBusy || scheduledBusy) throw httpError(409, "A shout-out or announcement is being prepared");
+    const playerState = runtime.player.getState();
+    if (!playerState.nowPlaying || playerState.transition) throw httpError(409, "Play a song outside a crossfade before queueing a shout-out");
+    if (playerState.announcement) throw httpError(409, "A shout-out is already queued");
+    if (!config.djVoiceApiKey || !config.djVoiceId) throw httpError(503, "DJ voice is not configured on the server");
+    if (typeof body.text !== "string" || !body.text.trim() || body.text.trim().length > 250) {
+      throw httpError(400, "Shout-out must be between 1 and 250 characters");
+    }
+    shoutoutBusy = true;
+    let directory;
+    try {
+      await mkdir(ANNOUNCEMENT_DIRECTORY);
+      directory = ANNOUNCEMENT_DIRECTORY;
+      const path = join(directory, "shoutout.mp3");
+      await synthesizeShoutout({ text: body.text, apiKey: config.djVoiceApiKey, voiceId: config.djVoiceId, outputPath: path });
+      const clip = await saveClip(prisma, VOICE_CLIPS_DIRECTORY, path, body.text);
+      try {
+        await runtime.player.queueAnnouncement(path, directory);
+      } catch (error) {
+        throw httpError(409, error.message);
+      }
+      directory = null;
+      try {
+        const history = await recordShoutout(prisma, body.text, clip.id);
+        return reply.code(202).send({ queued: true, history });
+      } catch (error) {
+        request.log.error(error, "Shout-out queued but history could not be saved");
+        return reply.code(202).send({ queued: true, history: null });
+      }
+    } finally {
+      shoutoutBusy = false;
+      if (directory) await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   fastify.get("/api/admin/party-dj", { preHandler: requireAdmin }, async () => runtime.partyDj.status());
 
   fastify.post("/api/admin/party-dj", { preHandler: requireAdmin }, async (request) => {
@@ -39,6 +247,8 @@ export async function adminRoutes(fastify) {
   });
 
   fastify.post("/api/admin/party-dj/retry", { preHandler: requireAdmin }, async () => runtime.partyDj.retryFailed());
+
+  fastify.post("/api/admin/party-dj/scan", { preHandler: requireAdmin }, async () => runtime.partyDj.scanLibrary());
 
   fastify.get("/api/admin/party-dj/analysis/:id", { preHandler: requireAdmin }, async (request) =>
     runtime.partyDj.getCorrection(request.params.id)

@@ -63,7 +63,12 @@ export const useYoutubeStore = defineStore('youtube', {
       if (!job?.id) return;
       const index = this.jobs.findIndex((entry) => entry.id === job.id);
       if (index === -1) {
-        this.jobs = [job, ...this.jobs].slice(0, 20);
+        this.jobs = [job, ...this.jobs];
+        while (this.jobs.length > 20) {
+          const index = this.jobs.findLastIndex((entry) => FINAL_STATUSES.has(entry.status));
+          if (index < 0) break;
+          this.jobs.splice(index, 1);
+        }
         if (job.kind === 'song' && FINAL_STATUSES.has(job.status)) this.finishSongJob(job);
         return;
       }

@@ -92,6 +92,9 @@ export const config = {
   audioProbeExec: resolveExec(process.env.AUDIO_PROBE_EXEC, "../../ffmpeg-8.1.2/bin/ffprobe.exe", "ffprobe"),
   audioTranscodeExec: resolveExec(process.env.AUDIO_TRANSCODE_EXEC, "../../ffmpeg-8.1.2/bin/ffmpeg.exe", "ffmpeg"),
   partyDjPython: String(process.env.PARTY_DJ_PYTHON || (IS_WIN ? "python" : "python3")).trim(),
+  djVoiceApiKey: String(process.env.DJ_VOICE_API_KEY || "").trim(),
+  djVoiceId: String(process.env.DJ_VOICE_ID || "").trim(),
+  announcementVoiceId: String(process.env.ANNOUNCEMENT_VOICE_ID || "").trim(),
 
   /** yt-dlp downloads land in the folder-import inbox and become moods. */
   ytdlpExec: resolveExec(process.env.YTDLP_EXEC, "../../yt-dlp/yt-dlp.exe", "yt-dlp"),

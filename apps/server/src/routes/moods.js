@@ -1,5 +1,9 @@
 import { requireObjectBody } from "../lib/http.js";
 import { getRequester, requireAdmin } from "../lib/identity.js";
+import { prisma } from "../db.js";
+import { runtime } from "../runtime.js";
+import { fetchWeeklyChart, previewGeneratedMood } from "../services/mood-generator.js";
+import { labs } from "../services/mood-discovery.js";
 import {
   createMood,
   createMoodFromHistory,
@@ -11,6 +15,26 @@ import {
 } from "../services/moods.js";
 
 export async function moodRoutes(fastify) {
+  fastify.post("/api/moods/seed-recordings", { preHandler: requireAdmin }, async (request) => {
+    const body = requireObjectBody(request.body);
+    if (typeof body.seedId !== "string") throw Object.assign(new Error("A seed song is required"), { statusCode: 400 });
+    const song = await prisma.song.findUnique({ where: { id: body.seedId } });
+    if (!song) throw Object.assign(new Error("Seed song not found"), { statusCode: 404 });
+    return { recordings: await labs.search(song.title, song.artist) };
+  });
+  fastify.post("/api/moods/similar-recordings", { preHandler: requireAdmin }, async (request) => {
+    const body = requireObjectBody(request.body);
+    return { recordings: await labs.similar(body.recordingId) };
+  });
+  fastify.post("/api/moods/generate-preview", { preHandler: requireAdmin }, async (request) => {
+    const body = requireObjectBody(request.body);
+    if (!runtime.partyDj) throw Object.assign(new Error("Party DJ analysis is unavailable"), { statusCode: 503 });
+    return previewGeneratedMood({
+      prisma, partyDj: runtime.partyDj, seedId: body.seedId,
+      durationMinutes: body.durationMinutes, chart: await fetchWeeklyChart(),
+      similar: body.recordingId ? await labs.similar(body.recordingId) : []
+    });
+  });
   fastify.get("/api/moods", async () => {
     return { moods: await listMoods() };
   });

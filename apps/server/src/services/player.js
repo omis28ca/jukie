@@ -5,6 +5,8 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { config } from "../config.js";
 import { mapSong } from "../lib/serializers.js";
+import { httpError } from "../lib/http.js";
+import { requireSupportedAnnouncementPath } from "../lib/announcement-path.js";
 import { orderQueuedItems } from "./queue-order.js";
 import { runtime } from "../runtime.js";
 import { planTransition } from "../dj/transition-plan.js";
@@ -40,6 +42,9 @@ const PLAYER_STATE_PATH = isAbsolute(playerStateSetting)
   ? playerStateSetting
   : join(process.cwd(), playerStateSetting);
 const TRANSITION_DIRECTORY = `${PLAYER_STATE_PATH}.transition`;
+export const ANNOUNCEMENT_DIRECTORY = `${PLAYER_STATE_PATH}.announcement`;
+export const VOICE_CLIPS_DIRECTORY = `${PLAYER_STATE_PATH}.voice-clips`;
+export const SCHEDULED_VOICE_DIRECTORY = `${PLAYER_STATE_PATH}.scheduled-voices`;
 
 async function readPersistedPlayerState() {
   try {
@@ -158,6 +163,8 @@ export function createPlayerService({
   let transitionPreparation = null;
   let preparedTransition = null;
   let activeTransition = null;
+  let announcement = null;
+  let overlay = null;
   let transitionGeneration = 0;
   let transitionCommitPromise = Promise.resolve();
   let positionRate = 1;
@@ -215,6 +222,8 @@ export function createPlayerService({
       loopQueue: isLoopQueueEnabled,
       queueStopped: isQueueStopped,
       transition: activeTransition ? { mode: activeTransition.plan.mode } : null,
+      announcement: announcement?.playing ? "playing" : announcement ? "queued" : null,
+      scheduledAnnouncement: Boolean(overlay),
       audioOutput: {
         deviceId: preferredAudioOutputDeviceId,
         applied: audioOutputApplyStatus.applied,
@@ -258,6 +267,17 @@ export function createPlayerService({
     if (msg.event === "file-loaded" && activeTransition) {
       handleTransitionFileLoaded().catch((error) => {
         io.emit("player:error", { message: `Party DJ transition failed: ${error.message}` });
+      });
+    }
+    if (msg.event === "file-loaded" && announcement) {
+      const current = announcement;
+      sendCommand(["get_property", "path"]).then((path) => {
+        if (announcement === current && path === current.path) {
+          current.playing = true;
+          emitState();
+        }
+      }).catch((error) => {
+        io.emit("player:error", { message: `Could not identify DJ voice playback: ${error.message}` });
       });
     }
   }
@@ -466,7 +486,7 @@ export function createPlayerService({
   async function commitTransition(transition, position) {
     const { outgoing, next, plan, outputPath } = transition;
     if (currentQueueItem?.id !== outgoing.id || state !== "playing" || !mpvSocket ||
-        !runtime.partyDj?.isEnabled() || position > plan.outgoingStart + 0.1) return false;
+        announcement || overlay || !runtime.partyDj?.isEnabled() || position > plan.outgoingStart + 0.1) return false;
 
     await sendCommand(["loadfile", outputPath, "append"]);
     try {
@@ -475,7 +495,7 @@ export function createPlayerService({
         speed: String(plan.speed)
       }]);
       const committed = await prisma.$transaction(async (tx) => {
-        if (isStopping || isQueueStopped || !runtime.partyDj?.isEnabled()) return false;
+        if (isStopping || isQueueStopped || announcement || overlay || !runtime.partyDj?.isEnabled()) return false;
         const queued = await tx.queueItem.findMany({
           where: { status: "queued" },
           orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -520,7 +540,7 @@ export function createPlayerService({
         await rollbackQueue();
         throw error;
       }
-      if (isStopping || isQueueStopped || !runtime.partyDj?.isEnabled() ||
+      if (isStopping || isQueueStopped || announcement || overlay || !runtime.partyDj?.isEnabled() ||
           !Number.isFinite(currentPosition) || currentPosition > plan.outgoingStart + 0.15) {
         await rollbackQueue();
         await sendCommand(["playlist-clear"]);
@@ -567,7 +587,7 @@ export function createPlayerService({
     let ticking = false;
     let lastAttempt = 0;
     transitionTimer = setInterval(async () => {
-      if (ticking || !runtime.partyDj?.isEnabled() || !currentQueueItem || !mpvSocket ||
+      if (ticking || announcement || overlay || !runtime.partyDj?.isEnabled() || !currentQueueItem || !mpvSocket ||
           state !== "playing" || activeTransition || exitStatusOverride || isStopping || isQueueStopped) return;
       const duration = Number(currentQueueItem.song?.duration);
       if (!Number.isFinite(duration) || duration <= 15 || getPositionSeconds() < duration - 25) return;
@@ -609,6 +629,81 @@ export function createPlayerService({
   }
 
   // ─── Playback control ────────────────────────────────────────────
+
+  async function queueAnnouncement(path, directory) {
+    if (overlay) throw new Error("A scheduled announcement is playing");
+    if (announcement) throw new Error("A shout-out is already queued");
+    const pending = { path, directory, playing: false };
+    announcement = pending;
+    try {
+      invalidateTransitionPreparation();
+      await transitionCommitPromise;
+      if (!mpvProcess || !mpvSocket || !currentQueueItem || activeTransition || isStopping || isQueueStopped) {
+        throw new Error("A song must be playing outside a crossfade to queue a shout-out");
+      }
+
+      await sendCommand(["loadfile", path, "append"]);
+      if (announcement !== pending) throw new Error("Playback ended before the shout-out was queued");
+      emitState();
+    } catch (error) {
+      if (announcement === pending) announcement = null;
+      throw error;
+    }
+  }
+
+  async function playScheduledAnnouncement(path, durationSeconds) {
+    if (overlay || announcement || state !== "playing" || !mpvSocket || !currentQueueItem || activeTransition)
+      throw httpError(409, "Music must be playing outside another announcement or crossfade");
+    if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 120)
+      throw httpError(400, "Announcement audio duration must be between 0 and 120 seconds");
+    const remaining = Number(currentQueueItem.song?.duration) - getUnroundedPositionSeconds();
+    if (!Number.isFinite(remaining) || remaining < durationSeconds + 2)
+      throw httpError(409, "Not enough time remains in this song for the announcement");
+    requireSupportedAnnouncementPath(path);
+    const targetItem = currentQueueItem;
+    invalidateTransitionPreparation();
+    await transitionCommitPromise;
+    if (overlay || announcement || state !== "playing" || !mpvSocket || activeTransition ||
+        isStopping || isQueueStopped || currentQueueItem !== targetItem ||
+        Number(targetItem.song?.duration) - getUnroundedPositionSeconds() < durationSeconds + 2)
+      throw httpError(409, "Playback changed before announcement started");
+    const current = { startedAt: getUnroundedPositionSeconds(), durationSeconds };
+    const targetProcess = mpvProcess;
+    overlay = current;
+    try {
+      await sendCommand(["set_property", "lavfi-complex",
+        `[aid1]volume=0.25[m];amovie='${path}',asetpts=PTS-STARTPTS[v];[m][v]amix=inputs=2:duration=first:normalize=0[ao]`]);
+      emitState();
+      while (overlay === current && !current.cancelled && mpvProcess === targetProcess && mpvSocket &&
+             currentQueueItem === targetItem && state !== "idle" && !isStopping) {
+        await sleep(250);
+        if (state === "playing" && getUnroundedPositionSeconds() - current.startedAt >= durationSeconds + 0.3) break;
+      }
+      if (overlay !== current || current.cancelled || mpvProcess !== targetProcess || !mpvSocket ||
+          currentQueueItem !== targetItem || state === "idle" || isStopping)
+        throw new Error("Announcement was interrupted before completion");
+      await sendCommand(["set_property", "lavfi-complex", ""]);
+      overlay = null;
+      emitState();
+    } catch (error) {
+      if (overlay === current) {
+        if (mpvSocket && mpvProcess === targetProcess) {
+          try { await sendCommand(["set_property", "lavfi-complex", ""]); }
+          catch (restoreError) {
+            io.emit("player:error", { message: `Could not restore music volume: ${restoreError.message}` });
+            targetProcess.kill("SIGTERM");
+          }
+        }
+        overlay = null;
+        emitState();
+      }
+      throw error;
+    }
+  }
+
+  function cancelScheduledAnnouncement() {
+    if (overlay) overlay.cancelled = true;
+  }
 
   async function ensurePlaying() {
     if (isAdvancing) {
@@ -774,6 +869,10 @@ export function createPlayerService({
         const transition = activeTransition;
         activeTransition = null;
         if (transition) await removeTransitionFiles(transition);
+        const finishedAnnouncement = announcement;
+        announcement = null;
+        overlay = null;
+        if (finishedAnnouncement) await rm(finishedAnnouncement.directory, { recursive: true, force: true });
         if (mpvSocket) { mpvSocket.destroy(); mpvSocket = null; }
         if (!capturedSocketSpec.isNamedPipe) {
           try { await rm(capturedSocketSpec.connectPath, { force: true }); } catch {}
@@ -833,10 +932,11 @@ export function createPlayerService({
   // ─── Admin controls ──────────────────────────────────────────────
 
   async function skip() {
+    cancelScheduledAnnouncement();
     await transitionCommitPromise.catch(() => {});
     invalidateTransitionPreparation();
     if (!mpvProcess) return;
-    exitStatusOverride = "skipped";
+    exitStatusOverride = announcement?.playing ? "played" : "skipped";
     if (mpvSocket) {
       try { await sendCommand(["quit"]); return; } catch {}
     }
@@ -920,6 +1020,8 @@ export function createPlayerService({
 
   async function seek(positionSeconds) {
     await transitionCommitPromise.catch(() => {});
+    if (overlay) throw httpError(409, "Cannot seek during a scheduled announcement");
+    if (announcement?.playing) throw httpError(409, "Cannot seek during a DJ shout-out");
     invalidateTransitionPreparation();
     clearInterval(speedRampTimer);
     await speedRampPromise;
@@ -1009,6 +1111,7 @@ export function createPlayerService({
   async function stop() {
     if (isStopping) return;
     isQueueStopped = true;
+    cancelScheduledAnnouncement();
     await transitionCommitPromise.catch(() => {});
     invalidateTransitionPreparation();
     await advancementPromise;
@@ -1023,7 +1126,7 @@ export function createPlayerService({
       return;
     }
 
-    await terminateActivePlayback("stopped");
+    await terminateActivePlayback(announcement?.playing ? "played" : "stopped");
   }
 
   async function start() {
@@ -1056,7 +1159,7 @@ export function createPlayerService({
       await closeHandlingPromise;
       return;
     }
-    await terminateActivePlayback("stopped");
+    await terminateActivePlayback(announcement?.playing ? "played" : "stopped");
   }
 
   async function performOrphanedPlaybackCleanup() {
@@ -1129,6 +1232,7 @@ export function createPlayerService({
     orphanCleanupPromise = (async () => {
       const result = await performOrphanedPlaybackCleanup();
       await rm(TRANSITION_DIRECTORY, { recursive: true, force: true });
+      await rm(ANNOUNCEMENT_DIRECTORY, { recursive: true, force: true });
       return result;
     })();
     return orphanCleanupPromise;
@@ -1150,6 +1254,9 @@ export function createPlayerService({
     shutdown,
     getState,
     getAudioOutputPreference,
-    cancelPartyDjPreparation: invalidateTransitionPreparation
+    cancelPartyDjPreparation: invalidateTransitionPreparation,
+    queueAnnouncement,
+    playScheduledAnnouncement,
+    cancelScheduledAnnouncement
   };
 }

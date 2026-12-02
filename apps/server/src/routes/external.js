@@ -1,6 +1,6 @@
 import { httpError, requireObjectBody } from "../lib/http.js";
 import { createRateLimiter } from "../lib/http.js";
-import { getRequester } from "../lib/identity.js";
+import { getRequester, requireAdmin } from "../lib/identity.js";
 import { mapSong } from "../lib/serializers.js";
 import { enqueueSong } from "../services/queue.js";
 import {
@@ -61,6 +61,23 @@ export async function externalRoutes(fastify) {
       channel: request.body.channel,
       viewer: requester,
       playNext
+    });
+
+    return reply.code(202).send({ job });
+  });
+
+  fastify.post("/api/external/youtube/import", { preHandler: requireAdmin }, async (request, reply) => {
+    requireObjectBody(request.body);
+    if (request.body.authorized !== true) throw httpError(400, "Confirm permission to download and store this track");
+    const videoId = assertVideoId(request.body.videoId);
+    const existing = await findYoutubeSong(videoId);
+    if (existing) return reply.code(200).send({ song: mapSong(existing) });
+    const job = await addYoutubeSong({
+      videoId,
+      title: request.body.title,
+      channel: request.body.channel,
+      viewer: getRequester(request),
+      importOnly: true
     });
     return reply.code(202).send({ job });
   });

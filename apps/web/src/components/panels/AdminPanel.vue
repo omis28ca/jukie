@@ -27,6 +27,12 @@ const partyDjAnalysis = ref(null);
 const partyDjCorrection = ref({ bpm: '', danceability: '', key: '', scale: '' });
 const partyDjCorrectionBusy = ref(false);
 let partyDjTimer = null;
+const djVoiceConfigured = ref(false);
+const shoutoutHistory = ref([]);
+const savedShoutouts = ref([]);
+const stationSchedule = ref({ enabled: false, intervalMinutes: 15 });
+const shoutout = ref('');
+const shoutoutBusy = ref(false);
 
 const newMoodName = ref('');
 const renamingId = ref('');
@@ -96,6 +102,7 @@ onMounted(async () => {
     await loadHistory();
     await loadStorage();
     await loadPartyDj();
+    await loadDjVoice();
   }
   partyDjTimer = setInterval(() => {
     if (session.isAdmin) loadPartyDj();
@@ -109,6 +116,83 @@ async function loadPartyDj() {
     partyDj.value = await api.get('/api/admin/party-dj');
   } catch (error) {
     ui.error(error);
+  }
+}
+
+async function loadDjVoice() {
+  try {
+    const result = await api.get('/api/admin/dj-voice');
+    djVoiceConfigured.value = result.configured;
+    shoutoutHistory.value = result.history;
+    savedShoutouts.value = result.clips;
+    stationSchedule.value = result.schedule;
+  } catch (error) {
+    ui.error(error);
+  }
+}
+
+async function queueShoutout(text) {
+  if (shoutoutBusy.value || player.announcement || !djVoiceConfigured.value) return false;
+  shoutoutBusy.value = true;
+  try {
+    const result = await api.post('/api/admin/dj-voice', { text });
+    ui.success('Shout-out queued after the current song');
+    if (result.history) shoutoutHistory.value = result.history;
+    else ui.error('Shout-out was queued, but its history could not be saved.');
+    await loadDjVoice();
+    return true;
+  } catch (error) {
+    ui.error(error);
+    return false;
+  } finally {
+    shoutoutBusy.value = false;
+  }
+}
+
+async function requeueSaved(clip) {
+  if (shoutoutBusy.value || player.announcement) return;
+  shoutoutBusy.value = true;
+  try {
+    const result = await api.post(`/api/admin/dj-voice/clips/${encodeURIComponent(clip.id)}/queue`);
+    if (result.history) shoutoutHistory.value = result.history;
+    else ui.error('Shout-out was queued, but its history could not be saved.');
+    ui.success('Saved shout-out queued after the current song');
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    shoutoutBusy.value = false;
+  }
+}
+
+async function toggleStationClip(clip) {
+  shoutoutBusy.value = true;
+  try {
+    const result = await api.post(`/api/admin/dj-voice/clips/${encodeURIComponent(clip.id)}/station`, { enabled: !clip.stationId });
+    savedShoutouts.value = result.clips;
+  } catch (error) { ui.error(error); }
+  finally { shoutoutBusy.value = false; }
+}
+
+async function saveStationSchedule() {
+  shoutoutBusy.value = true;
+  try {
+    stationSchedule.value = await api.post('/api/admin/dj-voice/schedule', {
+      enabled: stationSchedule.value.enabled, intervalMinutes: Number(stationSchedule.value.intervalMinutes)
+    });
+    ui.success('Station ID schedule saved');
+  } catch (error) { ui.error(error); }
+  finally { shoutoutBusy.value = false; }
+}
+
+async function sendShoutout() {
+  if (await queueShoutout(shoutout.value)) shoutout.value = '';
+}
+
+function requeueHistory(entry) {
+  const clip = savedShoutouts.value.find((item) => item.id === entry.clipId);
+  if (clip) return requeueSaved(clip);
+  if (window.confirm('This older shout-out has no saved audio. Generate it again using ElevenLabs credits?')) {
+    return queueShoutout(entry.text);
   }
 }
 
@@ -324,6 +408,7 @@ async function submitPin() {
     await loadHistory();
     await loadStorage();
     await loadPartyDj();
+    await loadDjVoice();
   } catch (error) {
     pinError.value = error?.message || 'That PIN was rejected.';
   }
@@ -332,6 +417,8 @@ async function submitPin() {
 function lock() {
   session.signOutAdmin();
   outputs.value = [];
+  shoutoutHistory.value = [];
+  savedShoutouts.value = [];
   ui.info('Admin locked');
 }
 
@@ -490,6 +577,46 @@ async function deleteSong(song) {
     </section>
 
     <fieldset class="admin-body" :disabled="!isAdmin">
+      <section class="section">
+        <div class="section-head"><h2>DJ voice shout-out</h2></div>
+        <form class="panel stack" @submit.prevent="sendShoutout">
+          <p class="muted small">Admin-written text is sent to ElevenLabs for speech generation and plays after the current song. One shout-out can be queued at a time.</p>
+          <p v-if="!djVoiceConfigured" class="muted small">Configure the ElevenLabs API key and voice ID on the server to enable shout-outs.</p>
+          <p v-if="player.announcement" class="muted small">Shout-out {{ player.announcement }}.</p>
+          <label for="dj-shoutout">Message (up to 250 characters)</label>
+          <textarea id="dj-shoutout" v-model="shoutout" maxlength="250" rows="3" required :disabled="!djVoiceConfigured || shoutoutBusy"></textarea>
+          <button class="btn btn-primary" type="submit" :disabled="!djVoiceConfigured || shoutoutBusy || Boolean(player.announcement) || !shoutout.trim()">
+            {{ shoutoutBusy ? 'Generating…' : 'Queue shout-out' }}
+          </button>
+          <div v-if="isAdmin" class="shoutout-history">
+            <h3>Last 10 queued shout-outs</h3>
+            <p v-if="shoutoutHistory.length" class="muted small">Older shout-outs without saved audio must be generated again and use ElevenLabs credits.</p>
+            <ol v-if="shoutoutHistory.length" class="shoutout-list">
+              <li v-for="(entry, index) in shoutoutHistory" :key="`${entry.queuedAt}-${index}`">
+                <button class="shoutout-requeue" type="button" :disabled="shoutoutBusy || Boolean(player.announcement) || (!entry.clipId && !djVoiceConfigured)"
+                  :aria-label="`Queue shout-out again: ${entry.text}`" @click="requeueHistory(entry)">{{ entry.text }}</button>
+                <time class="muted small" :datetime="entry.queuedAt">{{ new Date(entry.queuedAt).toLocaleString() }}</time>
+              </li>
+            </ol>
+            <p v-else class="muted small">No shout-outs queued yet.</p>
+          </div>
+          <div v-if="isAdmin" class="shoutout-history">
+            <h3>Saved clips and station IDs</h3>
+            <p class="muted small">Saved clips replay without ElevenLabs credits. Enable clips as station IDs, then enable the schedule. IDs play between songs, never over music.</p>
+            <ul v-if="savedShoutouts.length" class="shoutout-list">
+              <li v-for="clip in savedShoutouts" :key="clip.id">
+                <button class="shoutout-requeue" type="button" :disabled="shoutoutBusy || Boolean(player.announcement)" @click="requeueSaved(clip)">{{ clip.text }}</button>
+                <label><input type="checkbox" :checked="clip.stationId" :disabled="shoutoutBusy" @change="toggleStationClip(clip)" /> Station ID</label>
+              </li>
+            </ul>
+            <p v-else class="muted small">New shout-outs are saved here after generation.</p>
+            <label><input v-model="stationSchedule.enabled" type="checkbox" :disabled="shoutoutBusy" /> Enable scheduled station IDs</label>
+            <label for="station-interval">Interval in minutes</label>
+            <input id="station-interval" v-model.number="stationSchedule.intervalMinutes" type="number" min="1" max="1440" :disabled="shoutoutBusy" />
+            <button type="button" class="btn btn-sm" :disabled="shoutoutBusy" @click="saveStationSchedule">Save station schedule</button>
+          </div>
+        </form>
+      </section>
       <section class="section">
         <div class="section-head"><h2>Party DJ</h2></div>
         <div class="panel stack">
@@ -1003,6 +1130,37 @@ async function deleteSong(song) {
 
 .grow {
   flex: 1;
+}
+
+.shoutout-list {
+  margin: 0.5rem 0 0;
+  padding-left: 1.5rem;
+  overflow-wrap: anywhere;
+}
+
+.shoutout-list li {
+  padding: 0.3rem 0;
+}
+
+.shoutout-requeue {
+  color: var(--accent);
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.shoutout-requeue:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.shoutout-list time {
+  display: block;
 }
 
 .vol-row {

@@ -14,6 +14,8 @@ export const usePlayerStore = defineStore('player', {
     positionSeconds: 0,
     loopQueue: false,
     queueStopped: false,
+    announcement: null,
+    scheduledAnnouncement: false,
     audioOutput: { ...EMPTY_OUTPUT },
     loaded: false,
     seeking: false,
@@ -42,6 +44,8 @@ export const usePlayerStore = defineStore('player', {
       }
       if (typeof payload.loopQueue === 'boolean') this.loopQueue = payload.loopQueue;
       if (typeof payload.queueStopped === 'boolean') this.queueStopped = payload.queueStopped;
+      if ('announcement' in payload) this.announcement = payload.announcement;
+      if (typeof payload.scheduledAnnouncement === 'boolean') this.scheduledAnnouncement = payload.scheduledAnnouncement;
       this.audioOutput = { ...EMPTY_OUTPUT, ...(payload.audioOutput || {}) };
       this.loaded = true;
       this.lastServerAt = Date.now();
