@@ -32,7 +32,8 @@ production files. Do not run `git pull`, reset, clean, or overwrite them until t
 with the intended release and safely reconciled. The current local worktree may also contain
 uncommitted work. A production backup was retained under
 `/home/pmadmin/irdj-backup-party-dj.YrekgpxD`; it predates Party DJ and is not a substitute for a
-fresh backup.
+fresh backup. The later announcements deployment also has a private backup at
+`/home/pmadmin/irdj-backup-announcements.uEHJVsJV`.
 
 ## Before an update
 
@@ -142,6 +143,21 @@ step. Retain the systemd override setting `PARTY_DJ_PYTHON`; use `sudo systemctl
 after changing any unit or drop-in. The analyzer also needs `ffprobe`, and transitions need
 `ffmpeg` and `mpv`. Party DJ is opt-in; its enabled state and analysis are persisted in SQLite.
 Do not enable it or trigger a scan during deployment unless the admin asks.
+
+AI voice shout-outs are separate and optional. To enable them, an admin supplies
+`DJ_VOICE_API_KEY` and `DJ_VOICE_ID` in the protected server environment and restarts the service.
+Never commit or print the API key. ElevenLabs receives the shout-out text and may charge for use;
+the feature queues admin-written messages after the current song.
+Saved voice clips are stored under the configured `PLAYER_STATE_FILE` with `.voice-clips` appended;
+back up that directory together with SQLite. Old shout-out history does not contain recoverable audio.
+Scheduled announcements additionally require a distinct `ANNOUNCEMENT_VOICE_ID` in the protected
+server environment; they use the same API key, and generated clips are stored under
+`PLAYER_STATE_FILE` with `.scheduled-voices` appended. Include that directory in backups.
+On the current mixer, the player-state path must not contain apostrophes, backslashes, colons,
+commas, brackets or semicolons. Consult the scheduled announcements section of the README for
+playback and retry behavior. An announcement was reported inaudible on the deployed server and
+music volume did not return to its prior level; its cause has not been diagnosed. Keep scheduled
+announcements disabled until the issue is resolved.
 
 Review schema changes separately. The current Party DJ release requires no Prisma schema change.
 For future releases, use reviewed migrations where provided; this repository currently has no

@@ -113,6 +113,82 @@ reliable measure of energy. Beat, key and danceability estimates can be incorrec
 [licensing requirements](https://essentia.upf.edu/licensing_information.html); its optional
 pretrained models are not included or used here.
 
+### Generate a mood from a song
+
+Admins can preview a mood in the Moods drawer by choosing a library seed and a maximum duration
+of up to 240 minutes. The seed and candidates need Party DJ analysis and known durations. The Moods
+drawer's Analyze library button starts a scan without enabling automatic playback. Enabling Party DJ
+also starts scanning and may automatically play music when the queue is empty. The preview
+uses seed-relative tempo (including half/double time), estimated danceability and neighboring-song
+compatibility. It gives a small preference to title-and-artist matches in the top 100 of the
+[ListenBrainz](https://listenbrainz.org/) sitewide weekly chart. Matches may be ambiguous, and
+danceability is not a direct measure of energy. The chart reflects ListenBrainz users, not all
+music listeners; its entries are not seed-based recommendations. The public chart requires no
+ListenBrainz account or token. An unavailable chart prevents preview generation.
+
+Optionally search ListenBrainz Labs' MusicBrainz catalog and explicitly select the seed's recording
+and version. ListenBrainz Labs' experimental 180-day listening-session associations then give
+matching local songs a preference and provide related recordings to review. These associations do
+not establish audio compatibility, and the Labs service may change or have no data for a seed.
+Searching sends the seed's title and artist to ListenBrainz.
+
+The preview reports its actual duration, excluded unanalyzed tracks and chart or related entries not
+found by title and artist. Those entries are not necessarily compatible with the seed. For a missing
+entry an admin can search YouTube, select and review each matching video, then confirm permission
+to download and store all selected recordings before queueing imports. Search results are not
+verified matches. The drawer can also search up to 15 missing tracks at a time and propose
+unambiguous exact title-and-artist video titles; these are still unverified and must be reviewed.
+Imports do not queue
+playback, and download progress and errors appear in the drawer until the server restarts. A
+successful import is not automatically added to a mood: run analysis after it finishes, then
+preview again to evaluate compatibility. Automatic downloading is not performed. Saving creates a
+mood but does not change the active playback queue.
+
+### AI DJ shout-outs
+
+Admins can type a shout-out in the Admin drawer. With an ElevenLabs API key and voice ID configured
+as `DJ_VOICE_API_KEY` and `DJ_VOICE_ID` in the server environment, the message is sent to
+ElevenLabs for speech synthesis and queued after the current song, before the next song.
+This optional service may incur charges and receives the message text; do not send private content
+without consent. Only one shout-out can be queued at a time, and it is discarded if playback is
+skipped or stopped before it plays. It uses the current player volume and audio device. A song
+must be playing and not currently crossfading to queue a shout-out. Automatic track announcements
+and guest submissions are not included. The Admin drawer shows the last 10 successfully queued
+shout-outs, newest first; they are stored in the database even if later skipped or stopped. History
+begins when this feature is installed and is only accessible to admins. Newly generated clips are
+saved, so replaying them does not contact ElevenLabs or use credits. Older history entries have no
+saved audio; the admin can choose to generate them again, which uses credits.
+
+Admins can mark saved clips as station IDs and enable a schedule, defaulting to 15 minutes. When due,
+one enabled clip is queued after the current song; clips rotate, and playback may occur later if a
+song is paused, an announcement is already queued, or a crossfade is underway. No station IDs play
+when the queue is idle or stopped. The interval starts when enabled or edited and restarts when an ID
+is queued; a skipped or stopped ID still counts. The schedule and clip list persist across restarts.
+Audio files are stored in the `PLAYER_STATE_FILE` path with `.voice-clips` appended; back them up
+alongside the database. Existing shout-out history cannot recover old audio.
+
+### Scheduled announcements
+
+**Known issue:** On the deployed server, an announcement was reported inaudible and music did not
+return to its previous level. The cause has not yet been diagnosed. Disable scheduled announcements
+until playback and volume restoration are fixed.
+
+The Announcements drawer is a separate admin-only feature. Set `ANNOUNCEMENT_VOICE_ID` to a
+second ElevenLabs voice ID; it shares `DJ_VOICE_API_KEY` but never uses `DJ_VOICE_ID`. Creating an
+announcement sends its text to ElevenLabs and consumes credits once; saved audio is reused for later plays. Choose an
+interval and either a finite count or indefinite repetition. The first play is due after one
+interval, and later intervals begin after a completed play. When music is paused or idle, the
+announcement waits; a track must have enough remaining time, and crossfades and other voice clips
+take precedence. Music is ducked while the clip plays through the same mpv output, then restored
+to the currently selected volume. A skipped or interrupted clip is retried and does not count.
+Disabling and re-enabling restarts the interval. Schedules survive restarts; generated clips are
+stored at `PLAYER_STATE_FILE` with `.scheduled-voices` appended and must be included in backups.
+A completed fixed-count announcement cannot currently be restarted, although its audio remains
+saved. Deleting it also deletes its audio; creating it again uses credits.
+A failure to save the count after playback may cause a repeat. The current audio mixer requires a
+Linux-style player-state path without filtergraph special characters such as apostrophes, colons,
+commas, brackets, semicolons or backslashes.
+
 ---
 
 ## Repository Layout
@@ -283,6 +359,14 @@ On Windows development machines the server auto-detects bundled binaries before 
 - `AUDIO_PROBE_EXEC` → `../../ffmpeg-8.1.2/bin/ffprobe.exe`
 
 On Ubuntu, leave these unset; the packaged binaries are already on `PATH`.
+
+### AI DJ voice (optional)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DJ_VOICE_API_KEY` | unset | ElevenLabs API key; keep private and never commit it |
+| `DJ_VOICE_ID` | unset | ID of the ElevenLabs voice to use |
+| `ANNOUNCEMENT_VOICE_ID` | unset | Separate ElevenLabs voice ID for scheduled announcements; uses `DJ_VOICE_API_KEY` |
 
 ### MQTT bridge (optional)
 
@@ -592,6 +676,10 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | `GET` | `/api/moods` | List moods with song counts |
 | `GET` | `/api/moods/:id` | Mood with its ordered songs |
 | `POST` | `/api/moods` | Admin |
+| `POST` | `/api/moods/generate-preview` | Admin — preview analyzed library tracks: `{ seedId, durationMinutes, recordingId? }` (maximum 240 minutes) |
+| `POST` | `/api/moods/seed-recordings` | Admin — find MusicBrainz recording choices: `{ seedId }` |
+| `POST` | `/api/moods/similar-recordings` | Admin — fetch ListenBrainz Labs associations: `{ recordingId }` |
+| `POST` | `/api/external/youtube/import` | Admin — import a reviewed video without requesting playback: `{ videoId, authorized: true, title?, channel? }` |
 | `POST` | `/api/moods/from-history` | Admin — build a mood from the playback history: `{ name, limit? }` or `{ name, songIds }` |
 | `PUT` | `/api/moods/:id` | Admin |
 | `DELETE` | `/api/moods/:id` | Admin |
@@ -602,6 +690,11 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/api/admin/auth` | Validate a PIN before storing it in the browser |
+| `GET` | `/api/admin/dj-voice` | Whether the optional voice service is configured |
+| `POST` | `/api/admin/dj-voice` | Generate and queue an admin shout-out: `{ text }` (1–250 characters) |
+| `POST` | `/api/admin/dj-voice/clips/:id/queue` | Queue saved audio without regenerating |
+| `POST` | `/api/admin/dj-voice/clips/:id/station` | Enable or disable a saved clip as a station ID: `{ enabled }` |
+| `POST` | `/api/admin/dj-voice/schedule` | Configure station IDs: `{ enabled, intervalMinutes }` (1–1440) |
 | `GET` | `/api/admin/settings/audio-output` | Current device plus the devices mpv reports |
 | `POST` | `/api/admin/settings/audio-output` | `{ deviceId }`, applied live when possible |
 | `GET` | `/api/admin/storage` | Upload/artwork file counts, bytes, and orphan counts |
