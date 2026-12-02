@@ -169,18 +169,17 @@ alongside the database. Existing shout-out history cannot recover old audio.
 
 ### Scheduled announcements
 
-**Known issue:** On the deployed server, an announcement was reported inaudible and music did not
-return to its previous level. The cause has not yet been diagnosed. Disable scheduled announcements
-until playback and volume restoration are fixed.
-
 The Announcements drawer is a separate admin-only feature. Set `ANNOUNCEMENT_VOICE_ID` to a
 second ElevenLabs voice ID; it shares `DJ_VOICE_API_KEY` but never uses `DJ_VOICE_ID`. Creating an
 announcement sends its text to ElevenLabs and consumes credits once; saved audio is reused for later plays. Choose an
 interval and either a finite count or indefinite repetition. The first play is due after one
 interval, and later intervals begin after a completed play. When music is paused or idle, the
 announcement waits; a track must have enough remaining time, and crossfades and other voice clips
-take precedence. Music is ducked while the clip plays through the same mpv output, then restored
-to the currently selected volume. A skipped or interrupted clip is retried and does not count.
+take precedence. The clip is mixed into the running mpv through a labelled audio filter
+(`@irdj-announcement`): music is ducked to 15% (about -16.5 dB), the voice is speech-normalized so
+quiet synthesized clips stay intelligible, and removing the filter restores the music at the
+currently selected volume. Adding and removing the filter causes a brief (well under a second) dip
+while mpv rebuilds its filter chain. A skipped or interrupted clip is retried and does not count.
 Disabling and re-enabling restarts the interval. Schedules survive restarts; generated clips are
 stored at `PLAYER_STATE_FILE` with `.scheduled-voices` appended and must be included in backups.
 A completed fixed-count announcement cannot currently be restarted, although its audio remains

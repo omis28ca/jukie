@@ -155,9 +155,11 @@ server environment; they use the same API key, and generated clips are stored un
 `PLAYER_STATE_FILE` with `.scheduled-voices` appended. Include that directory in backups.
 On the current mixer, the player-state path must not contain apostrophes, backslashes, colons,
 commas, brackets or semicolons. Consult the scheduled announcements section of the README for
-playback and retry behavior. An announcement was reported inaudible on the deployed server and
-music volume did not return to its prior level; its cause has not been diagnosed. Keep scheduled
-announcements disabled until the issue is resolved.
+playback and retry behavior. Releases before the scheduled-announcement mixer fix mixed through
+mpv `lavfi-complex`; clearing it deselected the song's audio track and left mpv silently stalled
+until a restart or skip, and the unboosted voice was masked by the ducked music. After deploying,
+`node --test test/scheduled-announcement-audio.test.js` in `apps/server` (needs mpv and ffmpeg) measures the
+mixed output level rather than player state.
 
 Review schema changes separately. The current Party DJ release requires no Prisma schema change.
 For future releases, use reviewed migrations where provided; this repository currently has no
