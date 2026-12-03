@@ -106,7 +106,7 @@ export async function externalRoutes(fastify) {
       folderName: request.body.folderName,
       mode,
       playlist,
-      requestedBy: requester.name
+      viewer: requester
     });
 
     return reply.code(202).send({ job });

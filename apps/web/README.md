@@ -65,6 +65,19 @@ When `VITE_MQTT_URL` is set the app:
 - The admin PIN is validated through `POST /api/admin/auth`, stored as `jukie.pin`, and sent as the
   `x-admin-pin` header. Admin-only UI stays disabled until the server accepts the PIN.
 
+### Admin playlist imports
+
+In the Moods panel, **Create a mood from a Spotify playlist** accepts a public Spotify playlist
+URL. The server reuses library songs and downloads confident YouTube matches for missing tracks,
+then saves a new mood in playlist order without changing playback. Progress and individual track
+errors are shown in the panel; failed or unmatched tracks are omitted and duplicates appear once.
+Spotify lists whose full track count cannot be verified are rejected. No Spotify credentials are
+required.
+
+Authenticated admins can also select long YouTube results and download files without the app's
+guest duration, file-size, or download-time limits. Live results remain unavailable for song adds;
+playlist item caps, disk capacity, and operator-configured yt-dlp arguments still apply.
+
 ## Routes
 
 | Route | Purpose |

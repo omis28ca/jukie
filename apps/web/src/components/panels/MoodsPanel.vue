@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import MoodCard from '../MoodCard.vue';
 import SongCard from '../SongCard.vue';
 import { useMoodsStore } from '../../stores/moods';
@@ -42,6 +42,58 @@ let searchedTracks = new Set();
 const scanStatus = ref(null);
 const scanLoading = ref(false);
 const importJobs = computed(() => youtube.jobs.filter((job) => job.importRequested));
+const spotifyUrl = ref('');
+const spotifyJobs = ref([]);
+const spotifyStarting = ref(false);
+let spotifyPoll;
+
+async function refreshSpotifyImports() {
+  if (!session.isAdmin) return;
+  try {
+    const response = await api.get('/api/moods/spotify-imports');
+    const wasRunning = spotifyJobs.value.some((job) => job.status === 'running');
+    spotifyJobs.value = response.jobs;
+    if (wasRunning && !response.jobs.some((job) => job.status === 'running')) {
+      moods.fetch();
+      library.fetch();
+    }
+  } catch (error) {
+    clearInterval(spotifyPoll);
+    spotifyPoll = null;
+    ui.error(error);
+  }
+}
+
+function startSpotifyPolling() {
+  if (spotifyPoll || !session.isAdmin) return;
+  refreshSpotifyImports();
+  spotifyPoll = setInterval(refreshSpotifyImports, 3000);
+}
+
+async function importSpotifyPlaylist() {
+  spotifyStarting.value = true;
+  try {
+    const response = await api.post('/api/moods/spotify-imports', { url: spotifyUrl.value.trim() });
+    spotifyJobs.value = [response.job, ...spotifyJobs.value.filter((job) => job.id !== response.job.id)];
+    spotifyUrl.value = '';
+    ui.info('Spotify playlist import started');
+    startSpotifyPolling();
+  } catch (error) {
+    ui.error(error);
+  } finally {
+    spotifyStarting.value = false;
+  }
+}
+
+watch(() => session.isAdmin, (isAdmin) => {
+  if (isAdmin) startSpotifyPolling();
+  else {
+    clearInterval(spotifyPoll);
+    spotifyPoll = null;
+    spotifyJobs.value = [];
+  }
+});
+onBeforeUnmount(() => clearInterval(spotifyPoll));
 const seedOptions = computed(() => {
   const term = seedSearch.value.trim().toLowerCase();
   return library.songs.filter((song) =>
@@ -170,7 +222,8 @@ async function findMatchingSources() {
       try {
         const query = `${track.artist} ${track.title}`.slice(0, 200);
         const response = await api.get(`/api/external/youtube/search?q=${encodeURIComponent(query)}`);
-        const results = (response.results || []).filter((result) => isExactVideoMatch(track, result));
+        const results = (response.results || []).filter((result) =>
+          isExactVideoMatch(track, result, { allowTooLong: session.isAdmin }));
         searchedTracks.add(`${track.artist}\0${track.title}`);
         if (results.length !== 1 || reviewedImports.value.some((entry) => entry.result.videoId === results[0]?.videoId)) {
           unmatched += 1;
@@ -253,6 +306,7 @@ const availableSongs = computed(() => {
 onMounted(() => {
   if (!moods.loaded) moods.fetch();
   if (session.isAdmin) youtube.fetchJobs();
+  startSpotifyPolling();
 });
 
 async function open(mood) {
@@ -301,6 +355,26 @@ async function saveSongs() {
 
 <template>
   <div>
+    <details v-if="session.isAdmin" class="section panel">
+      <summary>Create a mood from a Spotify playlist</summary>
+      <form class="stack" @submit.prevent="importSpotifyPlaylist">
+        <p class="muted">Public playlists only. Existing library songs are reused; missing tracks are matched on YouTube and downloaded without changing playback. Spotify may not expose every track in large playlists; incomplete lists cannot be imported.</p>
+        <label for="spotify-playlist-url">Spotify playlist URL</label>
+        <input id="spotify-playlist-url" v-model="spotifyUrl" type="url" required placeholder="https://open.spotify.com/playlist/…" :disabled="spotifyStarting" />
+        <button class="btn btn-primary" type="submit" :disabled="spotifyStarting || !spotifyUrl.trim()">{{ spotifyStarting ? 'Reading playlist…' : 'Create mood' }}</button>
+      </form>
+      <div v-for="job in spotifyJobs" :key="job.id" class="stack">
+        <h3>{{ job.name }} — {{ job.status }}</h3>
+        <p role="status">{{ job.tracks.filter((track) => track.status !== 'pending').length }} / {{ job.tracks.length }} processed<template v-if="job.error"> — {{ job.error }}</template></p>
+        <p v-if="job.status === 'completed'" class="muted">Mood created with {{ job.tracks.filter((track) => track.status === 'ready').length }} songs. Unmatched, failed, and duplicate tracks are listed below.</p>
+        <details>
+          <summary>Track details</summary>
+          <ul class="available-songs">
+            <li v-for="(track, index) in job.tracks" :key="index">{{ track.title || 'Unknown track' }} — {{ track.artist || 'Unknown artist' }}: {{ track.status }}<template v-if="track.error"> — {{ track.error }}</template></li>
+          </ul>
+        </details>
+      </div>
+    </details>
     <details v-if="session.isAdmin" class="section panel" @toggle="!library.loaded && library.fetch()">
       <summary>Generate a mood from a song</summary>
       <form class="stack" @submit.prevent="generatePreview">
@@ -377,9 +451,9 @@ async function saveSongs() {
                     <a :href="result.url" target="_blank" rel="noopener noreferrer">{{ result.title }}</a>
                     — {{ result.channel || 'Unknown channel' }}<template v-if="result.duration"> ({{ Math.floor(result.duration / 60) }}:{{ String(result.duration % 60).padStart(2, '0') }})</template>
                     <template v-if="result.songId"> — already in library</template>
-                    <template v-if="result.isLive || result.tooLong"> — not eligible</template>
+                    <template v-if="result.isLive"> — not eligible</template>
                   </span>
-                  <button class="btn btn-sm" type="button" :disabled="importing || findingMatches || result.isLive || result.tooLong" @click="reviewSource(result)">Select this match</button>
+                  <button class="btn btn-sm" type="button" :disabled="importing || findingMatches || result.isLive" @click="reviewSource(result)">Select this match</button>
                 </li>
               </ul>
             </template>

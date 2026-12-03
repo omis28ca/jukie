@@ -350,12 +350,12 @@ stored in the database and takes precedence over these variables on the next sta
 | Variable | Default | Description |
 | --- | --- | --- |
 | `YTDLP_EXEC` | bundled `yt-dlp/yt-dlp.exe` on Windows, otherwise `yt-dlp` on `PATH` | Full path to the `yt-dlp` binary |
-| `YTDLP_MAX_FILE_MB` | `500` | Per-file cap passed as `--max-filesize` |
+| `YTDLP_MAX_FILE_MB` | `500` | Per-file size cap for guest downloads |
 | `YTDLP_MAX_PLAYLIST_ITEMS` | `50` | Maximum items fetched when playlist mode is enabled |
-| `YTDLP_MAX_SONG_MINUTES` | `20` | Longest video that YouTube search can add as a single song |
-| `YTDLP_TIMEOUT_MS` | `1800000` | Hard timeout before a download is killed |
+| `YTDLP_MAX_SONG_MINUTES` | `20` | Longest video guests can add as a single song |
+| `YTDLP_TIMEOUT_MS` | `1800000` | Timeout before a guest download is killed |
 | `YTDLP_FALLBACK_CLIENTS` | `android,mweb,tv_simply` | Player clients retried once when YouTube rejects the default one; empty disables the retry |
-| `YTDLP_ARGS` | unset | Extra arguments appended to every `yt-dlp` call (for example `--cookies /path/cookies.txt`) |
+| `YTDLP_ARGS` | unset | Extra arguments appended to every `yt-dlp` call, including admin downloads (for example `--cookies /path/cookies.txt`) |
 
 ### External binaries
 
@@ -459,6 +459,26 @@ are ignored until renamed. Alternatively, increase `IMPORT_SETTLE_MS`.
 
 ### YouTube downloads (yt-dlp)
 
+#### Create a mood from Spotify
+
+Admins can paste a public `open.spotify.com/playlist/...` URL into **Create a mood from a Spotify
+playlist** in the Moods panel. IrDJ reads the public Spotify embed, reuses library songs matched by
+title and artist, and searches YouTube for missing tracks. It downloads confident matches without
+adding them to the playback queue, then creates a mood in playlist order. Duplicate songs are
+included once; unavailable, ambiguous, and failed tracks are reported individually. If none can
+be imported, no mood is created. Only one Spotify import runs at a time.
+
+Spotify's public embed may truncate large playlists. IrDJ checks Spotify's public track count and
+rejects incomplete or unverifiable lists rather than silently creating an incomplete mood. Private,
+unavailable, and non-music entries may also be inaccessible. Progress and failures are saved in the database; an
+import interrupted by a server restart is marked interrupted and can be started again, reusing
+previously downloaded songs. Automatic matching is not a guarantee of the correct recording.
+Only import recordings you have permission to download and store.
+
+No Spotify API credentials are required. The mood uses the Spotify playlist name and is saved as a
+new mood, without replacing an existing mood or selecting it for playback. The Moods panel shows
+the 20 most recently updated import jobs and their per-track results.
+
 #### Search and add a song
 
 The `/library` search bar filters the library as you type. Pressing Enter (or the **Search YouTube**
@@ -469,9 +489,12 @@ videos. Pasting a YouTube link searches for exactly that video.
 - Otherwise the server downloads the audio (YouTube's native M4A stream, so nothing is transcoded),
   splits `Artist - Title` uploads into tags, strips suffixes like "(Official Video)", keeps the
   thumbnail as cover art, stores the song with `sourceProvider: "youtube"`, and queues it for the
-  requester. A video someone else is already downloading is not fetched twice; each requester still
-  gets a queue entry.
-- Live streams and videos longer than `YTDLP_MAX_SONG_MINUTES` are refused.
+  requester. Requests for the same video and download policy share a job; if a different-policy
+  job finishes first, its saved song is reused. Each requester still gets a queue entry.
+- Live streams are refused. Guests cannot add videos longer than `YTDLP_MAX_SONG_MINUTES` or
+  download files larger than `YTDLP_MAX_FILE_MB`; authenticated admins are exempt from these
+  limits and from the guest download timeout. Admin downloads remain subject to available disk
+  space, other operational constraints, and any limits explicitly set in `YTDLP_ARGS`.
 - Searches take a few seconds on small boards, so results are cached for 10 minutes, at most 2 run at
   once, and each IP may search 20 times a minute. Non-admin callers may add 30 new songs per hour per
   IP; songs already in the library are not counted.
@@ -489,13 +512,15 @@ the normal [folder importer](#folder-imports-one-folder-per-mood) turns it into 
 - Optional **mood name** overrides the folder name; otherwise the video (or playlist) title is used.
   As with any folder import, an existing mood with that name is replaced.
 - **Playlist** mode downloads up to `YTDLP_MAX_PLAYLIST_ITEMS` entries into one folder, numbered by
-  playlist position.
+  playlist position; this count limit also applies to admins.
 - yt-dlp writes into a hidden staging folder, and the finished folder is renamed through an
   `.uploading` suffix, so the importer never sees a half-written download.
 - One download runs at a time (song adds included); the rest wait in a FIFO queue of up to 20.
   Progress, the resolved title, and failures stream to every client over the `ytdlp:job` Socket.IO
   event, and a waiting or running job can be cancelled. The server keeps the last 20 jobs in memory.
 - Non-admin callers are limited to 5 downloads per hour per IP.
+- Guest downloads use the `YTDLP_MAX_FILE_MB` size limit and `YTDLP_TIMEOUT_MS` timeout; authenticated
+  admins are exempt from both, subject to disk space and any limits in `YTDLP_ARGS`.
 - If YouTube refuses the default player client, the download is retried once using
   `YTDLP_FALLBACK_CLIENTS`.
 
@@ -691,6 +716,8 @@ Errors are returned as `{ "error": "message" }` with a matching HTTP status.
 | `GET` | `/api/moods` | List moods with song counts |
 | `GET` | `/api/moods/:id` | Mood with its ordered songs |
 | `POST` | `/api/moods` | Admin |
+| `GET` | `/api/moods/spotify-imports` | Admin — recent Spotify playlist import progress and track errors |
+| `POST` | `/api/moods/spotify-imports` | Admin — start a public Spotify playlist import: `{ url }` |
 | `POST` | `/api/moods/generate-preview` | Admin — preview analyzed library tracks: `{ seedId, durationMinutes, recordingId? }` (maximum 240 minutes) |
 | `POST` | `/api/moods/seed-recordings` | Admin — find MusicBrainz recording choices: `{ seedId }` |
 | `POST` | `/api/moods/similar-recordings` | Admin — fetch ListenBrainz Labs associations: `{ recordingId }` |

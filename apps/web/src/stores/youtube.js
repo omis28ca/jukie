@@ -1,12 +1,13 @@
 import { defineStore } from 'pinia';
 import { api } from '../lib/api';
 import { useUiStore } from './ui';
+import { useSessionStore } from './session';
 
 const FINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const ACTIVE_STATUSES = new Set(['queued', 'downloading']);
 
 // Song jobs this browser started, so only the person who clicked gets the "added" toast.
-const mySongJobs = new Set();
+const mySongJobs = new Map();
 
 function isStaleJob(current, next) {
   if (FINAL_STATUSES.has(current.status) && !FINAL_STATUSES.has(next.status)) return true;
@@ -35,9 +36,10 @@ export const useYoutubeStore = defineStore('youtube', {
     available: (state) => Boolean(state.status?.available),
     activeJob: (state) => state.jobs.find((job) => job.status === 'downloading') ?? null,
     folderJobs: (state) => state.jobs.filter((job) => job.kind !== 'song'),
-    /** The live (queued or downloading) song job for a video, if any. */
-    songJobFor: (state) => (videoId) =>
-      state.jobs.find((job) => job.kind === 'song' && job.videoId === videoId && ACTIVE_STATUSES.has(job.status)) ??
+    /** This browser's live song request for a video, if any. */
+    songJobFor: (state) => (videoId, isAdmin) =>
+      state.jobs.find((job) => job.kind === 'song' && job.videoId === videoId &&
+        ACTIVE_STATUSES.has(job.status) && mySongJobs.has(job.id) && mySongJobs.get(job.id) === isAdmin) ??
       null
   },
   actions: {
@@ -120,6 +122,7 @@ export const useYoutubeStore = defineStore('youtube', {
     /** Queues a result; songs not yet in the library are downloaded first, then queued. */
     async addSong(result, { playNext = false } = {}) {
       const ui = useUiStore();
+      const isAdmin = useSessionStore().isAdmin;
       this.adding = { ...this.adding, [result.videoId]: true };
       try {
         const payload = await api.post('/api/external/youtube/songs', {
@@ -131,7 +134,7 @@ export const useYoutubeStore = defineStore('youtube', {
         if (payload?.item) {
           ui.success(`Added “${payload.song?.title || result.title}” to the queue`);
         } else if (payload?.job) {
-          mySongJobs.add(payload.job.id);
+          mySongJobs.set(payload.job.id, isAdmin);
           this.applyJob(payload.job);
           ui.info(
             payload.job.status === 'queued'

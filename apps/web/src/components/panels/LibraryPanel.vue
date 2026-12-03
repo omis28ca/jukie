@@ -4,11 +4,13 @@ import SongCard from '../SongCard.vue';
 import { useLibraryStore } from '../../stores/library';
 import { useUiStore } from '../../stores/ui';
 import { useYoutubeStore } from '../../stores/youtube';
+import { useSessionStore } from '../../stores/session';
 
 const emit = defineEmits(['open-panel']);
 const library = useLibraryStore();
 const ui = useUiStore();
 const youtube = useYoutubeStore();
+const session = useSessionStore();
 
 const searchTerm = ref('');
 const selectedGenre = ref('');
@@ -181,7 +183,7 @@ function jobStatusLabel(job) {
             {{ youtube.starting ? 'Starting…' : 'Download' }}
           </button>
           <span v-if="youtube.status?.version" class="muted small">
-            yt-dlp {{ youtube.status.version }} · max {{ youtube.status.maxFileMb }} MB per file
+            yt-dlp {{ youtube.status.version }}<template v-if="!session.isAdmin"> · max {{ youtube.status.maxFileMb }} MB per file</template>
           </span>
         </div>
       </form>

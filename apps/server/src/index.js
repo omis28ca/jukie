@@ -14,6 +14,7 @@ import { createPartyDj } from "./services/party-dj.js";
 import { createImportWatcher, recoverFolderImports } from "./services/imports.js";
 import { createMqttBridge } from "./services/mqtt.js";
 import { getAudioOutputSetting, getVolumeSetting, setVolumeSetting } from "./services/settings.js";
+import { recoverSpotifyMoodImports, stopSpotifyMoodImports } from "./services/spotify-moods.js";
 import { loadStorageRoot } from "./services/storage.js";
 import { songRoutes } from "./routes/songs.js";
 import { queueRoutes } from "./routes/queue.js";
@@ -100,6 +101,7 @@ function shutdown(signal) {
   isShuttingDown = true;
   shutdownPromise = (async () => {
     fastify.log.info(`Received ${signal}, shutting down`);
+    stopSpotifyMoodImports();
     const playerShutdownPromise = player.shutdown();
     await partyDj.shutdown();
     await folderImporter.stop();
@@ -119,6 +121,7 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 try {
+  await recoverSpotifyMoodImports();
   await fastify.listen({ port: config.port, host: config.host });
   fastify.log.info(
     { playerExec: config.playerExec, audioProbeExec: config.audioProbeExec, audioTranscodeExec: config.audioTranscodeExec },
@@ -144,6 +147,7 @@ try {
 } catch (error) {
   if (!isShuttingDown) {
     isShuttingDown = true;
+    stopSpotifyMoodImports();
     await folderImporter.stop();
     await partyDj.shutdown();
     await player.shutdown();

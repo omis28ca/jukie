@@ -12,6 +12,7 @@ import { useSessionStore } from '../stores/session';
 import { useYoutubeStore } from '../stores/youtube';
 import { useUiStore } from '../stores/ui';
 import { formatTime } from '../lib/format';
+import { canAddYoutubeResult } from '../lib/youtube-result';
 
 const player = usePlayerStore();
 const queue = useQueueStore();
@@ -97,14 +98,14 @@ function onVolume(event) {
 }
 
 function youtubeAction(result) {
-  const job = youtube.songJobFor(result.videoId);
+  const job = youtube.songJobFor(result.videoId, session.isAdmin);
   if (job) return {
     disabled: true,
     label: job.status === 'queued' ? 'Waiting…' : `Downloading ${Math.round(job.progressPercent || 0)}%`
   };
   if (youtube.adding[result.videoId]) return { disabled: true, label: 'Adding…' };
   return {
-    disabled: Boolean((result.isLive || result.tooLong) && !result.songId),
+    disabled: !canAddYoutubeResult(result, session.isAdmin),
     label: 'Add'
   };
 }
@@ -340,7 +341,7 @@ async function shuffleQueue() {
                 <p class="faint">
                   {{ result.isLive ? 'Live' : formatTime(result.duration) }}
                   <span v-if="result.songId"> · In library</span>
-                  <span v-else-if="result.tooLong"> · Too long to add</span>
+                  <span v-else-if="result.tooLong && !result.songId && !session.isAdmin"> · Too long to add</span>
                 </p>
               </div>
               <div class="youtube-actions">

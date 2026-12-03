@@ -16,3 +16,11 @@ test('proposes only exact title and artist matches, not alternate versions', () 
   ]) assert.equal(isExactVideoMatch(track, result), false);
   assert.equal(isExactVideoMatch({ artist: '', title: 'The Song' }, { title: 'The Song' }), false);
 });
+
+test('admin matching can include long videos but still excludes live streams', () => {
+  const track = { artist: 'The Artist', title: 'The Song' };
+  const result = { title: 'The Artist - The Song', tooLong: true };
+  assert.equal(isExactVideoMatch(track, result), false);
+  assert.equal(isExactVideoMatch(track, result, { allowTooLong: true }), true);
+  assert.equal(isExactVideoMatch(track, { ...result, isLive: true }, { allowTooLong: true }), false);
+});

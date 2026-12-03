@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { config } from "../config.js";
@@ -40,6 +41,7 @@ const PROGRESS_PATTERN = /^\[download\]\s+(\d{1,3}(?:\.\d+)?)%/;
 const DESTINATION_PATTERN = /^\[(?:download|ExtractAudio|Merger)\]\s+(?:Destination|Merging formats into):\s*"?(.+?)"?$/;
 
 const jobs = [];
+const jobEvents = new EventEmitter();
 const pendingJobs = [];
 let activeJob = null;
 let availabilityCache = null;
@@ -48,14 +50,29 @@ let runningSearches = 0;
 
 /** Client-facing view of a job: the process handles never leave the server. */
 function serializeJob(job) {
-  const { cancel, cancelled, pid, run, requests, filtered, ...rest } = job;
+  const { cancel, cancelled, pid, run, requests, filtered, unrestricted, ...rest } = job;
   return { ...rest, requestCount: requests?.length ?? 0 };
 }
 
 function publish(job) {
   job.updatedAt = new Date().toISOString();
+  jobEvents.emit(job.id, job);
   runtime.realtime?.io?.emit("ytdlp:job", serializeJob(job));
   return job;
+}
+
+export function waitForYoutubeJob(jobId) {
+  const job = jobs.find((entry) => entry.id === jobId);
+  if (!job) throw httpError(404, "Download not found");
+  if (["completed", "failed", "cancelled"].includes(job.status)) return Promise.resolve(serializeJob(job));
+  return new Promise((resolve) => {
+    const listener = (updated) => {
+      if (!["completed", "failed", "cancelled"].includes(updated.status)) return;
+      jobEvents.removeListener(jobId, listener);
+      resolve(serializeJob(updated));
+    };
+    jobEvents.on(jobId, listener);
+  });
 }
 
 export function listYoutubeJobs() {
@@ -164,7 +181,7 @@ export async function getYoutubeDownloaderStatus({ refresh = false } = {}) {
   return availabilityCache;
 }
 
-function buildArgs({ url, stagingDir, mode, playlist, playerClients, kind = "folder" }) {
+export function buildYoutubeDownloadArgs({ url, stagingDir, mode, playlist, playerClients, kind = "folder", unrestricted = false }) {
   const args = [
     "--ignore-config",
     "--no-colors",
@@ -172,10 +189,9 @@ function buildArgs({ url, stagingDir, mode, playlist, playerClients, kind = "fol
     "--no-cache-dir",
     "--no-overwrites",
     "--retries",
-    "3",
-    "--max-filesize",
-    `${config.ytdlpMaxFileMb}M`
+    "3"
   ];
+  if (!unrestricted) args.push("--max-filesize", `${config.ytdlpMaxFileMb}M`);
 
   // --ffmpeg-location wants a path; a bare command name only works via PATH, which yt-dlp finds itself.
   if (/[\\/]/.test(config.audioTranscodeExec)) {
@@ -190,7 +206,7 @@ function buildArgs({ url, stagingDir, mode, playlist, playerClients, kind = "fol
     args.push(
       "--no-playlist",
       "--match-filter",
-      `!is_live & duration <= ${config.ytdlpMaxSongMinutes * 60}`,
+      unrestricted ? "!is_live" : `!is_live & duration <= ${config.ytdlpMaxSongMinutes * 60}`,
       "-o",
       join(stagingDir, "%(id)s.%(ext)s"),
       "-f",
@@ -240,14 +256,16 @@ function runYtdlp(job, args) {
     let stdoutRest = "";
     let stderrRest = "";
     let settled = false;
+    let timedOut = false;
 
     job.pid = child.pid ?? null;
 
-    const timeout = setTimeout(() => {
+    const timeout = job.unrestricted ? null : setTimeout(() => {
+      timedOut = true;
       job.message = "Download timed out; stopping yt-dlp";
       child.kill();
     }, config.ytdlpTimeoutMs);
-    timeout.unref?.();
+    timeout?.unref?.();
 
     job.cancel = () => {
       job.cancelled = true;
@@ -317,13 +335,17 @@ function runYtdlp(job, args) {
       settled = true;
       clearTimeout(timeout);
       if (stdoutRest) handleLine(stdoutRest);
+      if (job.cancelled) {
+        reject(new Error("Download cancelled"));
+        return;
+      }
+      if (timedOut) {
+        reject(new Error("Download timed out"));
+        return;
+      }
       if (code === 0 || code === 101) {
         // 101 is yt-dlp's "download stopped early" (e.g. --max-downloads/--max-filesize).
         resolve({ code, errorLines });
-        return;
-      }
-      if (job.cancelled) {
-        reject(new Error("Download cancelled"));
         return;
       }
       reject(new Error(errorLines.at(-1) || `yt-dlp exited with code ${code}`));
@@ -362,6 +384,7 @@ async function downloadWithRetry(job, { stagingDir, url, mode, playlist, kind })
     if (job.cancelled) break;
     await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     await mkdir(stagingDir, { recursive: true });
+    if (job.cancelled) throw new Error("Download cancelled");
 
     if (index > 0) {
       job.progressPercent = 0;
@@ -370,14 +393,16 @@ async function downloadWithRetry(job, { stagingDir, url, mode, playlist, kind })
     }
 
     try {
-      return await runYtdlp(job, buildArgs({ url, stagingDir, mode, playlist, playerClients, kind }));
+      return await runYtdlp(job, buildYoutubeDownloadArgs({
+        url, stagingDir, mode, playlist, playerClients, kind, unrestricted: job.unrestricted
+      }));
     } catch (error) {
       lastError = error;
       if (job.cancelled || error.statusCode === 503) throw error;
     }
   }
 
-  throw lastError ?? new Error("yt-dlp did not run");
+  throw lastError ?? new Error(job.cancelled ? "Download cancelled" : "yt-dlp did not run");
 }
 
 /**
@@ -459,7 +484,7 @@ export function validateYoutubeRequest({ url, mode = "audio", playlist = false }
  * Downloads a YouTube link with yt-dlp into the folder-import inbox. The finished folder is handed
  * to the normal import watcher, which turns it into a mood named after the folder.
  */
-export async function startYoutubeDownload({ url, folderName, mode = "audio", playlist = false, requestedBy } = {}) {
+export async function startYoutubeDownload({ url, folderName, mode = "audio", playlist = false, viewer } = {}) {
   const target = validateYoutubeRequest({ url, mode, playlist });
 
   const status = await getYoutubeDownloaderStatus({ refresh: true });
@@ -475,7 +500,8 @@ export async function startYoutubeDownload({ url, folderName, mode = "audio", pl
     playlistId: playlist ? target.playlistId : null,
     playlist,
     mode,
-    requestedBy: requestedBy || null,
+    requestedBy: viewer.name || null,
+    unrestricted: viewer.isAdmin === true,
     requestedName: folderName ? sanitizeFolderName(folderName) : null,
     title: null,
     folderName: null,
@@ -494,6 +520,7 @@ export async function startYoutubeDownload({ url, folderName, mode = "audio", pl
     const stagingDir = join(config.importDir, `${STAGING_PREFIX}${job.id}`);
     try {
       await downloadWithRetry(job, { stagingDir, url: target.url, mode, playlist });
+      if (job.cancelled) throw new Error("Download cancelled");
 
       const collected = await collectDownload(stagingDir);
       if (!collected) throw new Error("yt-dlp finished but produced no files");
@@ -549,6 +576,7 @@ export function cancelYoutubeDownload(jobId) {
   }
   if (job.status !== "downloading") throw httpError(409, "That download is no longer running");
 
+  job.cancelled = true;
   job.cancel?.();
   job.message = "Cancelling…";
   publish(job);
@@ -698,7 +726,7 @@ async function storeYoutubeSong(job, stagingDir) {
   if (!audio) {
     throw new Error(
       job.filtered
-        ? `That video is live or longer than ${config.ytdlpMaxSongMinutes} minutes`
+        ? (job.unrestricted ? "That video is live or upcoming" : `That video is live or longer than ${config.ytdlpMaxSongMinutes} minutes`)
         : "yt-dlp finished but produced no playable audio"
     );
   }
@@ -762,15 +790,17 @@ async function storeYoutubeSong(job, stagingDir) {
 
 /**
  * Adds one YouTube video to the library and queues it for everyone who asked. A video that is
- * already being downloaded just gains another requester instead of downloading twice.
+ * already being downloaded under the same limit policy gains another requester.
  */
 export async function addYoutubeSong({ videoId, title, channel, viewer, playNext = false, importOnly = false }) {
   if (typeof playNext !== "boolean") throw httpError(400, "playNext must be a boolean");
   if (typeof importOnly !== "boolean") throw httpError(400, "importOnly must be a boolean");
   const request = importOnly ? null : { viewer, playNext };
+  const unrestricted = viewer.isAdmin === true;
 
   const findInFlight = () => jobs.find(
-    (job) => job.kind === "song" && job.videoId === videoId && (job.status === "queued" || job.status === "downloading")
+    (job) => job.kind === "song" && job.videoId === videoId && job.unrestricted === unrestricted &&
+      (job.status === "queued" || job.status === "downloading")
   );
   const joinJob = (job) => {
     if (request) job.requests.push(request);
@@ -799,6 +829,7 @@ export async function addYoutubeSong({ videoId, title, channel, viewer, playNext
     playlist: false,
     mode: "audio",
     requestedBy: viewer.name || null,
+    unrestricted,
     requestedName: null,
     title: typeof title === "string" && title.trim() ? title.trim().slice(0, 200) : null,
     channel: typeof channel === "string" && channel.trim() ? channel.trim().slice(0, 200) : null,
@@ -819,8 +850,14 @@ export async function addYoutubeSong({ videoId, title, channel, viewer, playNext
   scheduleJob(job, async () => {
     const stagingDir = join(config.importDir, `${STAGING_PREFIX}${job.id}`);
     try {
-      await downloadWithRetry(job, { stagingDir, url: job.url, mode: "audio", playlist: false, kind: "song" });
-      const song = await storeYoutubeSong(job, stagingDir);
+      let song = await findYoutubeSong(job.videoId);
+      if (job.cancelled) throw new Error("Download cancelled");
+      if (!song) {
+        await downloadWithRetry(job, { stagingDir, url: job.url, mode: "audio", playlist: false, kind: "song" });
+        if (job.cancelled) throw new Error("Download cancelled");
+        song = await storeYoutubeSong(job, stagingDir);
+      }
+      if (job.cancelled) throw new Error("Download cancelled");
 
       job.songId = song.id;
       job.title = song.title;

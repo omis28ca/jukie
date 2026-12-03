@@ -4,6 +4,7 @@ import { prisma } from "../db.js";
 import { runtime } from "../runtime.js";
 import { fetchWeeklyChart, previewGeneratedMood } from "../services/mood-generator.js";
 import { labs } from "../services/mood-discovery.js";
+import { listSpotifyMoodImports, startSpotifyMoodImport } from "../services/spotify-moods.js";
 import {
   createMood,
   createMoodFromHistory,
@@ -15,6 +16,14 @@ import {
 } from "../services/moods.js";
 
 export async function moodRoutes(fastify) {
+  fastify.get("/api/moods/spotify-imports", { preHandler: requireAdmin }, async () => {
+    return { jobs: await listSpotifyMoodImports() };
+  });
+  fastify.post("/api/moods/spotify-imports", { preHandler: requireAdmin }, async (request, reply) => {
+    const body = requireObjectBody(request.body);
+    const job = await startSpotifyMoodImport({ url: body.url, viewer: getRequester(request) });
+    return reply.code(202).send({ job });
+  });
   fastify.post("/api/moods/seed-recordings", { preHandler: requireAdmin }, async (request) => {
     const body = requireObjectBody(request.body);
     if (typeof body.seedId !== "string") throw Object.assign(new Error("A seed song is required"), { statusCode: 400 });
